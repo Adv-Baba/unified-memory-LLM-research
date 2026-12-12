@@ -12,8 +12,9 @@ from huggingface_hub import hf_hub_download
 
 from ..gguf_reader import GGUFReader
 from ..q2p1 import HEADER_SIZE
-from .base import ConvertConfig, DenseMapper, ModelConverter, PacketEncoder, list_hf_gguf_files
+from .base import ConvertConfig, DenseMapper, ModelConverter, PacketEncoder, list_hf_files, list_hf_gguf_files
 from .mappers import DenseMapperRegistry
+from .vision_mappers import export_mmproj_vision, is_mmproj_file, pick_mmproj_file
 
 
 class GGUFModelConverter(ModelConverter):
@@ -33,6 +34,7 @@ class GGUFModelConverter(ModelConverter):
                 paths = [src]
             else:
                 paths = sorted(Path().glob(cfg.gguf))
+            paths = [p for p in paths if not is_mmproj_file(p)]
             if not paths:
                 raise FileNotFoundError(f"No .gguf files found at {cfg.gguf}")
             return paths, downloaded
@@ -47,6 +49,59 @@ class GGUFModelConverter(ModelConverter):
             paths.append(sp)
             downloaded.append(sp)
         return paths, downloaded
+
+    def _resolve_mmproj_path(self, cfg: ConvertConfig, gguf_paths: list[Path]) -> tuple[Path | None, bool]:
+        """Find the mmproj GGUF: explicit local path, else beside the local GGUF, else in the HF repo.
+
+        Returns `(path, downloaded)`.
+        """
+        if cfg.no_mmproj:
+            return None, False
+        if cfg.mmproj and Path(cfg.mmproj).is_file():
+            return Path(cfg.mmproj), False
+        pattern = cfg.mmproj  # not a local file: treat as a substring selector
+        local_dirs = {p.parent for p in gguf_paths} if cfg.gguf else set()
+        local = [str(f) for d in sorted(local_dirs) for f in sorted(d.glob("*.gguf"))]
+        if pick := pick_mmproj_file(local, pattern):
+            return Path(pick), False
+        if cfg.repo:
+            try:
+                remote = list_hf_files(cfg.repo, ".gguf")
+            except Exception as e:  # offline / private repo
+                print(f"  [mmproj] Could not list {cfg.repo}: {e}")
+                return None, False
+            if pick := pick_mmproj_file(remote, pattern):
+                print(f"  [mmproj] Downloading vision projector {pick} from {cfg.repo}")
+                return Path(hf_hub_download(cfg.repo, pick)), True
+        if cfg.mmproj:
+            raise FileNotFoundError(f"mmproj '{cfg.mmproj}' not found locally or in repo {cfg.repo}")
+        return None, False
+
+    def _vision_tensors(
+        self, cfg: ConvertConfig, out_dir: Path, gguf_paths: list[Path], downloaded: list[Path]
+    ) -> dict:
+        cfg_path = out_dir / "config.json"
+        vision_config = None
+        if cfg_path.exists():
+            try:
+                vision_config = json.loads(cfg_path.read_text()).get("vision_config")
+            except ValueError:
+                vision_config = None
+        if not vision_config and not cfg.mmproj:
+            return {}
+        mmproj_path, was_downloaded = self._resolve_mmproj_path(cfg, gguf_paths)
+        if mmproj_path is None:
+            if cfg.no_mmproj:
+                print("  [mmproj] Vision tower skipped (--no-mmproj); the model will have no vision weights.")
+                return {}
+            print(
+                "  [WARNING] config.json declares vision_config but no mmproj GGUF was found; the converted "
+                "model will have NO vision weights. Pass --mmproj <file|pattern> to include the vision tower."
+            )
+            return {}
+        if was_downloaded:
+            downloaded.append(mmproj_path)
+        return export_mmproj_vision(mmproj_path, vision_config)
 
     def convert(self, cfg: ConvertConfig, out_dir: Path) -> Path:
         out_dir = Path(out_dir)
@@ -130,7 +185,11 @@ class GGUFModelConverter(ModelConverter):
 
             if not cfg.skip_dense:
                 mapper = self._explicit_mapper or DenseMapperRegistry.resolve(moe_info["arch"])
-                mapper.export_dense(reader, out_dir, cfg, gguf_paths)
+                prepare = getattr(mapper, "prepare_config", None)
+                if callable(prepare):
+                    prepare(out_dir, cfg)
+                vision = self._vision_tensors(cfg, out_dir, gguf_paths, downloaded_paths)
+                mapper.export_dense(reader, out_dir, cfg, gguf_paths, extra_tensors=vision or None)
 
         if cfg.delete_shards and downloaded_paths:
             for sp in downloaded_paths:

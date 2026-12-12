@@ -396,6 +396,7 @@ speed-up/
 │       ├── base.py          # ConvertConfig, PacketEncoder, DenseMapper, ModelConverter ABCs & HF helpers
 │       ├── encoders.py      # Q2P1 / Q3P1 / Q4P1 / Q16P1 encoders + EncoderRegistry
 │       ├── mappers.py       # Qwen4GGUFDenseMapper (DeltaNet V-head un-permutation) + DenseMapperRegistry
+│       ├── vision_mappers.py        # GGUF mmproj vision tower -> HF `model.visual.*` dense weights
 │       ├── gguf_converter.py        # Streaming GGUF -> n+1-bit + Zero-RAM IQ4_NL SSD-PLE converter
 │       └── safetensors_converter.py # Streaming HF/local Safetensors -> n+1-bit + BF16 SSD-PLE converter
 ├── scripts/
@@ -408,12 +409,33 @@ speed-up/
 │   ├── test_3p1.py          # Fast (<3s) 3+1 Dynamic-LSB & Dynamic Layer Skip self-test
 │   ├── test_16p1.py         # Fast (<3s) 16+1-bit lossless FP16 Metal kernel & SSD store self-test
 │   ├── test_gguf.py         # Fast (<1s) GGUF v3 reader & dequantizer self-test
-│   └── test_api.py          # Fast (<1s) NPlus1Engine & HTTP server unit test
+│   ├── test_api.py          # Fast (<1s) NPlus1Engine & HTTP server unit test
+│   └── test_mmproj.py       # Fast GGUF mmproj -> HF vision-tower export test (no model download)
+├── backend/                 # Tt aiStudio Python backend (FastAPI): chat, OpenAI API, plugins/MCP, automations, agents
+│   ├── main.py              # `python -m backend.main` -> studio API on 127.0.0.1:7860
+│   ├── config.py            # AppSettings (TT_* env overrides: models root, engine root, ports, data dir)
+│   ├── core/ api/ plugins/ automation/ agents/ storage/
+│   └── tests/               # pytest suite (mock engine, no model download)
 ├── pyproject.toml           # Pip-installable package config
 ├── requirements.txt
 ├── LICENSE                  # MIT License
 └── README.md
 ```
+
+### Tt aiStudio Python backend (`backend/`)
+
+A FastAPI service on top of `NPlus1Engine` that shares one warm expert slab between chat sessions, an
+OpenAI-compatible API, custom endpoints, plugins/MCP tools, scheduled automations and a multi-agent
+project runner. From the repository root:
+
+```bash
+pip install -r requirements.txt -r backend/requirements.txt
+python -m backend.main                                         # studio API on http://127.0.0.1:7860
+TT_MOCK_ENGINE=1 python -m pytest backend/tests -q            # tests (mock engine, no model needed)
+```
+
+Converted models are read from `models/convert/` (override with `TT_MODELS_ROOT`); app data lives in
+`~/.tt-aistudio` (override with `TT_DATA_DIR`).
 
 ---
 

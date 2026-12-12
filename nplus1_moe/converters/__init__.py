@@ -22,6 +22,13 @@ from .mappers import (
     RawGGUFDenseMapper,
 )
 from .safetensors_converter import SafetensorsModelConverter
+from .vision_mappers import (
+    QwenVLMergerMapper,
+    VisionMapperRegistry,
+    VisionTowerMapper,
+    attach_mmproj_to_model,
+    export_mmproj_vision,
+)
 
 
 def create_converter(cfg: ConvertConfig) -> ModelConverter:
@@ -47,6 +54,11 @@ __all__ = [
     "RawGGUFDenseMapper",
     "GGUFModelConverter",
     "SafetensorsModelConverter",
+    "VisionTowerMapper",
+    "VisionMapperRegistry",
+    "QwenVLMergerMapper",
+    "export_mmproj_vision",
+    "attach_mmproj_to_model",
     "create_converter",
     "resolve_convert_out_dir",
 ]

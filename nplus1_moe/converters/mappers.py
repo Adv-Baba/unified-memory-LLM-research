@@ -23,6 +23,10 @@ class Qwen4GGUFDenseMapper(DenseMapper):
     def supports(self, arch: str) -> bool:
         return arch.lower() in ("qwen4exp", "qwen4_moe", "qwen4moe")
 
+    def prepare_config(self, out_dir: Path, cfg: ConvertConfig) -> None:
+        """Fetch config.json/tokenizer up front so the converter can read `vision_config` before export."""
+        self._ensure_config_and_tokenizer(out_dir, cfg)
+
     def _ensure_config_and_tokenizer(self, out_dir: Path, cfg: ConvertConfig) -> None:
         src_repo = cfg.hf_config_repo or self.DEFAULT_HF_CONFIG_REPO
         files = (
@@ -69,6 +73,7 @@ class Qwen4GGUFDenseMapper(DenseMapper):
         out_dir: Path,
         cfg: ConvertConfig,
         gguf_paths: list[Path],
+        extra_tensors: dict[str, Any] | None = None,
     ) -> Path | None:
         self._ensure_config_and_tokenizer(out_dir, cfg)
         self._link_or_copy_ple_gguf(reader, out_dir, cfg.delete_shards)
@@ -210,6 +215,9 @@ class Qwen4GGUFDenseMapper(DenseMapper):
                     pc = pc[:, :, None]
                 dense[f"{mp}ple.conv1d.weight"] = _bf16(pc)
 
+        for k, v in (extra_tensors or {}).items():
+            dense[k] = _bf16(v)
+
         dense_path = out_dir / "dense_weights.safetensors"
         mx.save_safetensors(str(dense_path), dense)
         print(f"  Qwen4 dense core exported: {dense_path} ({dense_path.stat().st_size / 1e9:.2f} GB, BF16)")
@@ -228,6 +236,7 @@ class RawGGUFDenseMapper(DenseMapper):
         out_dir: Path,
         cfg: ConvertConfig,
         gguf_paths: list[Path],
+        extra_tensors: dict[str, Any] | None = None,
     ) -> Path | None:
         dense_path = out_dir / "dense_weights_gguf.safetensors"
         dense_tensors: dict[str, mx.array] = {}
@@ -242,6 +251,8 @@ class RawGGUFDenseMapper(DenseMapper):
                 continue
             arr = reader.read_tensor(name).astype(np.float16)
             dense_tensors[name] = mx.array(arr)
+        for k, v in (extra_tensors or {}).items():
+            dense_tensors[k] = mx.array(np.asarray(v, dtype=np.float32)).astype(mx.bfloat16)
         if dense_tensors:
             mx.save_safetensors(str(dense_path), dense_tensors)
             print(f"  Dense weights exported: {dense_path} ({dense_path.stat().st_size / 1e9:.2f} GB)")

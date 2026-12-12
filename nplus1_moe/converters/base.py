@@ -43,6 +43,10 @@ class ConvertConfig:
     gguf: str | None = None
     gguf_pattern: str | None = None
     hf_config_repo: str | None = None
+    # Vision tower: local mmproj .gguf path, or a substring selecting the mmproj file in `repo`.
+    # None = auto-detect an mmproj next to the local GGUF / in the HF repo when config.json declares vision_config.
+    mmproj: str | None = None
+    no_mmproj: bool = False
 
 
 class PacketEncoder(ABC):
@@ -91,8 +95,12 @@ class DenseMapper(ABC):
         out_dir: Path,
         cfg: ConvertConfig,
         gguf_paths: list[Path],
+        extra_tensors: dict[str, Any] | None = None,
     ) -> Path | None:
-        """Export dense weights, config, tokenizer, and any zero-RAM PLE artifacts into `out_dir`."""
+        """Export dense weights, config, tokenizer, and any zero-RAM PLE artifacts into `out_dir`.
+
+        `extra_tensors` (e.g. HF-named vision-tower weights from an mmproj GGUF) are written into the same file.
+        """
 
 
 class ModelConverter(ABC):
@@ -132,7 +140,7 @@ def list_hf_files(repo: str, suffix: str) -> list[str]:
 
 
 def list_hf_gguf_files(repo: str, pattern: str | None) -> list[str]:
-    ggufs = list_hf_files(repo, ".gguf")
+    ggufs = [f for f in list_hf_files(repo, ".gguf") if "mmproj" not in f.lower()]
     if pattern:
         matched = [f for f in ggufs if pattern.lower() in f.lower()]
         if not matched:

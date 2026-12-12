@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from nplus1_moe.converters import (
     ConvertConfig,
     EncoderRegistry,
+    attach_mmproj_to_model,
     create_converter,
     resolve_convert_out_dir,
 )
@@ -48,7 +49,26 @@ def main() -> None:
     parser.add_argument("--delete-shards", action="store_true", help="Delete downloaded HF shards right after encoding")
     parser.add_argument("--skip-dense", action="store_true", help="(GGUF mode) Only write the N+1-bit expert packfile")
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument(
+        "--mmproj",
+        default=None,
+        help="(GGUF mode) Vision projector: local mmproj .gguf path, or a substring selecting it in --repo "
+        "(e.g. BF16). Default: auto-detect when config.json declares vision_config.",
+    )
+    parser.add_argument("--no-mmproj", action="store_true", help="(GGUF mode) Do not export the vision tower")
+    parser.add_argument(
+        "--attach-mmproj-to",
+        default=None,
+        metavar="MODEL_DIR",
+        help="Only add vision weights from --mmproj (a local file) to an already-converted model dir; no re-conversion",
+    )
     args = parser.parse_args()
+
+    if args.attach_mmproj_to:
+        if not args.mmproj or not Path(args.mmproj).is_file():
+            parser.error("--attach-mmproj-to needs --mmproj <local mmproj .gguf file>")
+        attach_mmproj_to_model(args.attach_mmproj_to, args.mmproj)
+        return
 
     cfg = ConvertConfig(
         bits=args.bits,
@@ -62,6 +82,8 @@ def main() -> None:
         gguf=args.gguf,
         gguf_pattern=args.gguf_pattern,
         hf_config_repo=args.hf_config_repo,
+        mmproj=args.mmproj,
+        no_mmproj=args.no_mmproj,
     )
     out_dir = resolve_convert_out_dir(args.out_dir, args.gguf or args.repo, args.bits)
     converter = create_converter(cfg)
