@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import mlx.core as mx
+from nplus1_moe.moe_runtime import DEFAULT_MAX_UM_GB
 from nplus1_moe import load_nplus1_vlm
 from scripts.chat import TerminalChatInput
 
@@ -77,7 +78,7 @@ def main():
     parser.add_argument("--image", default=None, help="Initial image path or URL (optional)")
     parser.add_argument("--prompt", default=None, help="One-shot prompt (omit for interactive multi-turn chat)")
     parser.add_argument("--max-tokens", type=int, default=512)
-    parser.add_argument("--max-um-gb", type=float, default=12.0)
+    parser.add_argument("--max-um-gb", type=float, default=DEFAULT_MAX_UM_GB, help="Hard Unified Memory cap for expert slab (GB)")
     parser.add_argument("--top-p", type=float, default=0.85)
     parser.add_argument("--min-k", type=int, default=4)
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 = greedy)")

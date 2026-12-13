@@ -12,12 +12,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows (Snapdragon X / Intel Windows)
+    resource = None  # type: ignore[assignment]
 import select
 import sys
-import termios
+try:
+    import termios
+except ImportError:  # Windows (Snapdragon X / Intel Windows)
+    termios = None  # type: ignore[assignment]
 import time
 from pathlib import Path
 
@@ -26,7 +33,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mlx.core as mx
 from mlx_lm.generate import stream_generate
 
+from nplus1_moe.moe_runtime import DEFAULT_MAX_UM_GB, DEFAULT_PREFILL_STEP_SIZE, detect_hardware_profile
 from nplus1_moe import configure_dynamic_slab, load_nplus1_model
+from nplus1_moe.kv_session import DEFAULT_KV_CACHE_DIR, SessionKVCache, model_fingerprint, session_file
 from nplus1_moe.moe_runtime import _gpu_expert_bytes
 
 
@@ -38,7 +47,7 @@ class TerminalChatInput:
         self._saved_termios = None
         self._session = None
 
-        if self._is_tty:
+        if self._is_tty and termios is not None:
             try:
                 self._saved_termios = termios.tcgetattr(sys.stdin.fileno())
             except termios.error:
@@ -107,7 +116,7 @@ class TerminalChatInput:
                 sys.stdout.flush()
             except Exception:
                 pass
-            if self._saved_termios is not None:
+            if self._saved_termios is not None and termios is not None:
                 try:
                     termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._saved_termios)
                 except termios.error:
@@ -292,21 +301,80 @@ def main():
     parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1", "16p1"], help="2p1 (2.0 bpw), 4p1 (3.0 bpw), or 16p1 (9.0 bpw FP16)")
     parser.add_argument("--context-length", "--ctx", type=int, default=32768, dest="context_length", help="Total context window in tokens (default: 32768 / 32K)")
     parser.add_argument("--max-tokens", type=int, default=2048, help="Max generated tokens per turn (default: 2048)")
-    parser.add_argument("--prefill-step-size", type=int, default=512, help="Tokens per chunked prefill step (default: 512)")
+    parser.add_argument("--prefill-step-size", type=int, default=DEFAULT_PREFILL_STEP_SIZE, help="Tokens per chunked prefill step")
     parser.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
     parser.add_argument("--temp", "--temperature", type=float, default=0.0, dest="temperature", help="Sampling temperature (0.0 = greedy decoding)")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")
-    parser.add_argument("--max-um-gb", type=float, default=12.0, help="Hard Unified Memory cap for expert slab (GB)")
+    parser.add_argument(
+        "--min-load-k",
+        type=int,
+        default=None,
+        help="Top-ranked experts that must be loaded before decoding continues; lower-ranked cold experts "
+        "with weight < 0.15 are skipped and prefetched in the background (default: engine default)",
+    )
+    parser.add_argument("--max-um-gb", type=float, default=DEFAULT_MAX_UM_GB, help="Hard Unified Memory cap for expert slab (GB)")
     parser.add_argument("--dense-bits", type=int, default=None, choices=[4, 8], help="Optional runtime quantization for BF16 dense core (4 or 8)")
     parser.add_argument("--no-entropy-pruning", action="store_true", help="Disable Shannon entropy K_eff = exp(H) expert pruning")
     parser.add_argument("--entropy-scale", type=float, default=1.0, help="Scale factor on entropy K_eff (lower = faster, higher = more experts)")
     parser.add_argument("--warmth-boost", type=float, default=0.08, help="Context-warmth sorting boost for prompt-warm experts")
     parser.add_argument("--no-zero-sync", action="store_true", help="Disable speculative zero-sync GPU decode")
     parser.add_argument("--no-auto-clear", action="store_true", help="Keep full sliding context without auto-clearing on topic switches")
+    parser.add_argument("--no-kv-reuse", action="store_true", help="Re-prefill the whole conversation every turn")
+    parser.add_argument(
+        "--session",
+        default=None,
+        help="Named chat session: history and its KV cache are saved to SSD and resumed on the next run",
+    )
+    parser.add_argument("--kv-cache-dir", default=str(DEFAULT_KV_CACHE_DIR), help="Where --session data is stored")
+    parser.add_argument(
+        "--cache-flush-interval",
+        type=int,
+        default=256,
+        help="Flush dead Metal cache buffers every N decode tokens during long generations (0 = disable)",
+    )
+    parser.add_argument(
+        "--loop-threshold",
+        type=float,
+        default=None,
+        help="Override 1+4 interlinked loop confidence threshold at runtime (e.g. 0.50 for faster decode)",
+    )
+    parser.add_argument(
+        "--coord-top-p",
+        type=float,
+        default=None,
+        help="Override 1+4 adaptive pillar probability threshold at runtime (e.g. 0.80)",
+    )
+    parser.add_argument(
+        "--auto-tune",
+        action="store_true",
+        help="Auto-select dense_bits, kv_bits, max_um_gb, cache flush, and 1+4 loop thresholds for Apple Silicon (M1-M6+), Intel, or Snapdragon",
+    )
     parser.add_argument("--max-history-tokens", type=int, default=None, help="History token budget (default: context_length - max_tokens)")
     parser.add_argument("--system", default="You are a helpful, concise AI assistant.")
     args = parser.parse_args()
+
+    if args.auto_tune:
+        hw = detect_hardware_profile()
+        if args.dense_bits is None:
+            args.dense_bits = hw.recommended_dense_bits
+        if args.kv_bits is None:
+            args.kv_bits = hw.recommended_kv_bits
+        if args.max_um_gb == DEFAULT_MAX_UM_GB:
+            args.max_um_gb = hw.recommended_max_um_gb
+        if args.cache_flush_interval == 256:
+            args.cache_flush_interval = hw.recommended_cache_flush_interval
+        if args.loop_threshold is None:
+            args.loop_threshold = hw.recommended_loop_threshold
+        if args.coord_top_p is None:
+            args.coord_top_p = hw.recommended_coord_top_p
+        if not hw.recommended_zero_sync:
+            args.no_zero_sync = True
+        print(
+            f"[Auto-Tune] {hw.backend} ({hw.device_name}, {hw.total_memory_gb:.0f} GB RAM) -> "
+            f"dense_bits={args.dense_bits}, kv_bits={args.kv_bits}, max_um_gb={args.max_um_gb:.1f}, "
+            f"loop_threshold={args.loop_threshold}, coord_top_p={args.coord_top_p}"
+        )
 
     max_history_tokens = (
         int(args.max_history_tokens)
@@ -332,6 +400,9 @@ def main():
         entropy_scale=args.entropy_scale,
         warmth_boost=args.warmth_boost,
         zero_sync=not args.no_zero_sync,
+        min_load_k=args.min_load_k,
+        loop_threshold=args.loop_threshold,
+        coord_top_p=args.coord_top_p,
     )
     max_per_layer, flush_n = configure_dynamic_slab(moes, store, args.max_um_gb, model=model)
     eff_cap_gb = max_per_layer * max(len(moes), 1) * _gpu_expert_bytes(store) / (1024**3)
@@ -358,6 +429,32 @@ def main():
         return slab_bytes / (1024**3) if slab_bytes > 0 else loaded * store.layout.raw_bytes / (1024**3)
 
     history: list[dict[str, str]] = [{"role": "system", "content": args.system}] if args.system else []
+    fresh_history = list(history)
+    kv_dir = Path(args.kv_cache_dir).expanduser()
+    fingerprint = model_fingerprint(args.model_dir, args.bits, args.dense_bits)
+    kv_path = session_file(kv_dir, fingerprint, args.session) if args.session else None
+    hist_path = (kv_dir / "histories" / (session_file(kv_dir, "", args.session).stem + ".json")) if args.session else None
+    kv_sess = SessionKVCache(model, fingerprint, path=kv_path, enabled=not args.no_kv_reuse)
+    if hist_path is not None and hist_path.is_file():
+        try:
+            history = json.loads(hist_path.read_text())
+            print(
+                f"[Resumed session '{args.session}': {sum(m['role'] != 'system' for m in history)} messages, "
+                f"{kv_sess.cached_tokens:,} tokens cached on SSD"
+                + (f" (cache not used: {kv_sess.last_load_error})" if kv_sess.last_load_error else "")
+                + "]\n"
+            )
+        except (OSError, ValueError):
+            history = list(fresh_history)
+
+    def _save_history() -> None:
+        if hist_path is None:
+            return
+        hist_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = hist_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(history, ensure_ascii=False))
+        os.replace(tmp, hist_path)
+
     term = TerminalChatInput()
 
     try:
@@ -375,7 +472,9 @@ def main():
             if user_input.lower() in ("/quit", "/exit", "exit", "quit"):
                 break
             if user_input.lower() == "/clear":
-                history = [{"role": "system", "content": args.system}] if args.system else []
+                history = list(fresh_history)
+                kv_sess.reset(delete_file=True)
+                _save_history()
                 _reset_context_state()
                 print("[Conversation cleared — GPU expert slab stays warm, prompt warmth reset!]\n")
                 continue
@@ -411,6 +510,7 @@ def main():
                 auto_clear=not args.no_auto_clear,
             )
             if ctx_action == "cleared":
+                kv_sess.reset(delete_file=False)
                 _reset_context_state()
             elif ctx_action == "trimmed":
                 _reset_transient()
@@ -437,7 +537,11 @@ def main():
                 print(f"[Context truncated: {prompt_tok_count:,} -> {len(gen_prompt):,} tokens to fit {args.context_length:,} window]")
                 prompt_tok_count = len(gen_prompt)
 
-            show_progress = prompt_tok_count > args.prefill_step_size
+            prompt_cache = None
+            if isinstance(gen_prompt, list):
+                gen_prompt, prompt_cache, _session_cb = kv_sess.begin_turn(gen_prompt)
+            fed_tokens = len(gen_prompt) if isinstance(gen_prompt, list) else prompt_tok_count
+            show_progress = fed_tokens > args.prefill_step_size
             prefill_printed = False
 
             def _progress_cb(done: int, total: int) -> None:
@@ -460,6 +564,14 @@ def main():
                 "prefill_step_size": args.prefill_step_size,
                 "prompt_progress_callback": _progress_cb,
             }
+            if prompt_cache is not None:
+                gen_kwargs["prompt_cache"] = prompt_cache
+
+                def _cb(done: int, total: int, _inner=_session_cb) -> None:
+                    _inner(done, total)
+                    _progress_cb(done, total)
+
+                gen_kwargs["prompt_progress_callback"] = _cb
             if args.kv_bits is not None:
                 gen_kwargs["kv_bits"] = args.kv_bits
                 gen_kwargs["kv_group_size"] = 64
@@ -488,10 +600,14 @@ def main():
                     print(resp.text, end="", flush=True)
                     reply_chunks.append(resp.text)
                     gen += 1
+                    if args.cache_flush_interval > 0 and (gen % args.cache_flush_interval) == 0:
+                        mx.clear_cache()
             except KeyboardInterrupt:
                 cancelled = True
                 print("\n[Generation cancelled]")
             finally:
+                if prompt_cache is not None:
+                    kv_sess.end_turn()
                 _reset_transient()
                 for m in moes:
                     m.flush_pending_to_slab(max_slab_experts=max_per_layer)
@@ -502,6 +618,7 @@ def main():
                 history.pop()
                 continue
             history.append({"role": "assistant", "content": _clean_assistant_for_history(reply_text)})
+            _save_history()
 
             dt = (time.perf_counter() - t_start) if t_start else 1.0
             n_dec = max(gen - 1, 1)
@@ -514,7 +631,9 @@ def main():
             slab_gb = _allocated_slab_gb(loaded)
             active_gb = mx.get_active_memory() / (1024**3)
             print(
-                f"\n\n[{gen} toks | ctx {prompt_tok_count + gen:,}/{args.context_length:,} | {tok_s:.1f} tok/s | "
+                f"\n\n[{gen} toks | ctx {prompt_tok_count + gen:,}/{args.context_length:,} | "
+                + (f"prefill {fed_tokens:,} new + {kv_sess.last_reused_tokens:,} cached | " if prompt_cache is not None else "")
+                + f"{tok_s:.1f} tok/s | "
                 f"{reuse:.1f}% reuse | {ssd_mb:.1f} MB/tok SSD | {slab_gb:.2f} GB slab / {active_gb:.2f} GB Metal ({loaded/total_experts*100:.1f}%)]\n"
             )
     finally:

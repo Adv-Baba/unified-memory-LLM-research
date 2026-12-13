@@ -10,7 +10,7 @@ from pathlib import Path
 from .vision_detect import has_vision_weights
 from .providers import BITS_BPW, ENGINE_SUPPORTED_BITS, MOCK_MODEL_ID
 
-_EXPERT_RE = re.compile(r"experts_(2p1|3p1|4p1|16p1)bit.*\.bin$")
+_EXPERT_RE = re.compile(r"experts_(?:escaped_)?(2p1|3p1|4p1|16p1)bit.*\.bin$")
 PLE_FILES = {"ple_table.bin": "BF16", "ple_iq4nl.gguf": "IQ4_NL"}
 GB = 1024 ** 3
 
@@ -43,7 +43,7 @@ class ModelRepository:
             if not f.is_file():
                 continue
             m = _EXPERT_RE.search(f.name)
-            if m and bits is None:
+            if m and bits is None and "escaped" not in f.name:
                 bits = m.group(1)
             try:
                 size = f.stat().st_size
@@ -59,11 +59,21 @@ class ModelRepository:
             pass
         ple_format = next((fmt for name, fmt in PLE_FILES.items() if (path / name).exists()), None)
         total = sum(f.pop("_bytes") for f in files)
+        tc = cfg.get("text_config") or cfg
+        kf_cfg = cfg.get("nplus1_knowledge_first") or {}
+        esc_cfg = cfg.get("nplus1_escape_layers") or {}
         info = {
             "id": path.name,
             "path": str(path),
             "bits": bits,
             "bpw": BITS_BPW.get(bits),
+            "num_experts": tc.get("num_experts"),
+            "knowledge_first": bool(kf_cfg.get("enabled", False)),
+            "knowledge_first_token": bool(kf_cfg.get("first_token_only", False)),
+            "adaptive_k": bool(kf_cfg.get("adaptive_k", False)),
+            "interlinked": bool(kf_cfg.get("interlinked", False)),
+            "max_loops": int(kf_cfg.get("max_loops", 1)),
+            "escape_layers": list(esc_cfg.get("layers", [])),
             "has_ple": ple_format is not None,
             "ple_format": ple_format,
             "has_vision": has_vision_weights(path),

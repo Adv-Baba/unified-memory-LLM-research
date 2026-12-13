@@ -137,7 +137,8 @@ def metal_device_info() -> dict[str, float]:
 
 def clamp_max_um_gb(requested: float | None, dense_bytes: int, working_set_gb: float | None) -> tuple[float, float]:
     """Memory guard: slab cap <= 0.85 * working set - dense weights. Returns (clamped, limit)."""
-    req = float(requested) if requested else 12.0
+    # Default 6 GB: keep a hot expert working set resident and stream the rest from SSD.
+    req = float(requested) if requested else 6.0
     if not working_set_gb:
         return req, req
     limit = max(0.5, 0.85 * working_set_gb - dense_bytes / 1e9)
@@ -182,7 +183,7 @@ class NPlus1Provider(InferenceProvider):
         kw: dict[str, Any] = dict(
             model_dir=str(self.model_dir), bits=bits, max_um_gb=self.max_um_gb,
             context_length=self.context_length,
-            prefill_step_size=int(options.get("prefill_step_size") or 512),
+            prefill_step_size=int(options.get("prefill_step_size") or 1024),
         )
         for key, cast in (("top_p", float), ("min_k", int), ("entropy_scale", float), ("warmth_boost", float),
                           ("io_threads", int), ("cache_limit_mb", int)):
@@ -284,10 +285,13 @@ class NPlus1Provider(InferenceProvider):
                     m.reset_stats()
                 if opens_think:
                     yield "<think>"
+                flush_every = int(getattr(eng, "cache_flush_interval", 256) or 0)
                 for resp in stream_generate(eng.model, eng.tokenizer, prompt=prompt, **kwargs):
                     if t_first is None:
                         t_first = time.perf_counter()
                     gen += 1
+                    if flush_every > 0 and (gen % flush_every) == 0:
+                        mx.clear_cache()
                     prompt_tokens = int(getattr(resp, "prompt_tokens", prompt_tokens) or prompt_tokens)
                     prompt_tps = float(getattr(resp, "prompt_tps", prompt_tps) or prompt_tps)
                     gen_tps = float(getattr(resp, "generation_tps", gen_tps) or gen_tps)

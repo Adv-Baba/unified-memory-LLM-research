@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""End-to-End 256 -> 4 + 1 MoE Compressor CLI for `nplus1-moe`.
+
+Combines:
+  Step 1: +1 Knowledge Pillar (reuses --pillar1-dir or auto-extracts shared_expert / centroid)
+  Step 2: Active-First Co-Activation + Domain Calibration Clustering (zero 0-mass pillars)
+  Step 3: Top-M Norm-Preserving Frequency-Weighted Merging (+ neuron alignment & optional wider d_ff)
+  Step 4: Router Collapse (256 -> 4) + Layer-Local Differentiable Distillation (routers + pillar scales + +1 LoRA)
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from nplus1_moe.pillar_compressor import FourPlusOneCompressor, PillarCompressionConfig
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Compress a 256-expert nplus1-moe model into a 4 + 1 architecture")
+    parser.add_argument("--model-dir", required=True, help="Source converted nplus1-moe model directory")
+    parser.add_argument("--out-dir", required=True, help="Output directory for the runnable 4 + 1 checkpoint")
+    parser.add_argument("--pillar1-dir", default=None, help="Optional Step 1 +1 Knowledge Pillar directory to reuse")
+    parser.add_argument("--num-pillars", type=int, default=4, help="Number of routed pillar experts per layer (default: 4)")
+    parser.add_argument("--top-k", type=int, default=2, help="Active pillars per token (1 or 2; +1 always runs)")
+    parser.add_argument("--source-bits", choices=["2p1", "4p1", "16p1"], default=None, help="Source packfile format")
+    parser.add_argument("--bits", choices=["2p1", "4p1", "16p1"], default="4p1", help="Output pillar packfile format")
+    parser.add_argument(
+        "--pillar-intermediate-size",
+        type=int,
+        default=None,
+        help="Optional wider intermediate dim (multiple of base moe_intermediate_size, e.g. 1024 or 2048)",
+    )
+    parser.add_argument("--merge-top-m", type=int, default=8, help="Merge top-M highest-mass experts per cluster (0 = all)")
+    parser.add_argument("--no-preserve-norm", action="store_true", help="Disable Frobenius norm restoration on merged pillars")
+    parser.add_argument("--no-align-neurons", action="store_true", help="Disable neuron permutation alignment before merge")
+    parser.add_argument("--no-calibration", action="store_true", help="Skip calibration forward pass (cluster via router weights only)")
+    parser.add_argument("--max-um-gb", type=float, default=10.0, help="Unified Memory slab cap during calibration")
+    parser.add_argument("--calibrate-steps", type=int, default=0, help="Per-layer differentiable distillation steps (routers + 5-expert LoRA)")
+    parser.add_argument("--calibrate-lr", type=float, default=1e-3, help="Learning rate for layer-local distillation")
+    parser.add_argument("--calibrate-temp", type=float, default=2.0, help="Reserved temperature arg")
+    parser.add_argument("--lora-rank", type=int, default=16, help="LoRA rank on the 4 routed pillars during distillation (0 = disable)")
+    parser.add_argument(
+        "--shared-lora-rank",
+        type=int,
+        default=None,
+        help="Optional LoRA rank on +1 Knowledge Pillar (default: auto = 0 when keeping pretrained shared_expert)",
+    )
+    parser.add_argument("--copy-ple", action="store_true", help="Copy PLE file instead of symlinking it")
+    parser.add_argument(
+        "--escape-layers",
+        type=str,
+        default="",
+        help="Comma-separated MoE layer indices to keep uncompressed (e.g. 39 or -1 for the final layer)",
+    )
+    parser.add_argument(
+        "--knowledge-first",
+        action="store_true",
+        default=True,
+        help="Hierarchical 1+4 dispatch (+1 Knowledge runs first and drives gate(x + k_out); enabled by default)",
+    )
+    parser.add_argument(
+        "--no-knowledge-first",
+        action="store_true",
+        help="Disable 1+4 Knowledge-First routing and use standard parallel gate(x) routing",
+    )
+    parser.add_argument(
+        "--knowledge-first-token",
+        action="store_true",
+        help="First token handled by +1 Knowledge only; onward +1 Knowledge routes to the 4 pillars (implies 1+4 route)",
+    )
+    parser.add_argument(
+        "--no-adaptive-k",
+        action="store_true",
+        help="Disable dynamic 1..4 pillar coordination (use fixed --top-k instead)",
+    )
+    parser.add_argument(
+        "--coord-top-p",
+        type=float,
+        default=0.85,
+        help="Cumulative probability threshold for +1 Knowledge coordinating 1..4 pillars (default: 0.85)",
+    )
+    parser.add_argument(
+        "--coord-min-k",
+        type=int,
+        default=1,
+        help="Minimum pillars activated per token by +1 coordinator (default: 1)",
+    )
+    parser.add_argument(
+        "--coord-max-k",
+        type=int,
+        default=4,
+        help="Maximum pillars activated per token by +1 coordinator (default: 4 = all pillars)",
+    )
+    parser.add_argument(
+        "--no-interlinked",
+        action="store_true",
+        help="Disable 4-pillar interlinking and iterative threshold loop",
+    )
+    parser.add_argument(
+        "--max-loops",
+        type=int,
+        default=3,
+        help="Max iterative loops across interlinked 4 pillars when token confidence < --loop-threshold (default: 3)",
+    )
+    parser.add_argument(
+        "--loop-threshold",
+        type=float,
+        default=0.75,
+        help="Coordinator confidence threshold to halt iterative looping early (default: 0.75)",
+    )
+    parser.add_argument(
+        "--loop-tol",
+        type=float,
+        default=0.05,
+        help="Relative residual delta tolerance for early loop convergence on loop >= 2 (default: 0.05)",
+    )
+    parser.add_argument(
+        "--no-closed-loop",
+        action="store_true",
+        help="Disable closed-loop sequential student-activation distillation (use open-loop teacher inputs)",
+    )
+    parser.add_argument(
+        "--closed-loop-weight",
+        type=float,
+        default=0.75,
+        help="Blend weight on closed-loop student activations vs teacher anchor (default: 0.75)",
+    )
+    parser.add_argument("--max-layers", type=int, default=0, help="Limit layers for quick experiments (0 = all)")
+    args = parser.parse_args()
+
+    escape_layers = tuple(
+        int(tok.strip()) for tok in args.escape_layers.split(",") if tok.strip()
+    )
+
+    cfg = PillarCompressionConfig(
+        num_pillars=args.num_pillars,
+        top_k=args.top_k,
+        source_bits=args.source_bits,
+        output_bits=args.bits,
+        pillar_intermediate_size=args.pillar_intermediate_size,
+        align_neurons=not args.no_align_neurons,
+        merge_top_m=args.merge_top_m,
+        preserve_norm=not args.no_preserve_norm,
+        use_calibration=not args.no_calibration,
+        max_um_gb=args.max_um_gb,
+        calibrate_kl_steps=args.calibrate_steps,
+        calibrate_kl_lr=args.calibrate_lr,
+        calibrate_kl_temp=args.calibrate_temp,
+        calibrate_lora_rank=args.lora_rank,
+        calibrate_shared_lora_rank=args.shared_lora_rank,
+        copy_ple=args.copy_ple,
+        escape_layers=escape_layers,
+        knowledge_first=bool((not args.no_knowledge_first) or args.knowledge_first_token),
+        knowledge_first_token=bool(args.knowledge_first_token),
+        adaptive_k=not args.no_adaptive_k,
+        coord_top_p=args.coord_top_p,
+        coord_min_k=args.coord_min_k,
+        coord_max_k=args.coord_max_k,
+        interlinked=not args.no_interlinked,
+        max_loops=args.max_loops,
+        loop_threshold=args.loop_threshold,
+        loop_tol=args.loop_tol,
+        closed_loop_distill=not args.no_closed_loop,
+        closed_loop_weight=args.closed_loop_weight,
+        max_layers=args.max_layers,
+    )
+
+    compressor = FourPlusOneCompressor()
+    res = compressor.compress(
+        args.model_dir,
+        args.out_dir,
+        cfg,
+        pillar1_dir=args.pillar1_dir,
+    )
+
+    zero_mass_layers = sum(1 for l in res.layers if any(m == 0.0 for m in l.cluster_mass_fractions))
+    print(
+        f"\n[4 + 1 Compression Complete] {res.num_experts_in} -> {res.num_pillars} + 1 "
+        f"(top-{res.top_k} + shared) | compressed_layers={res.num_layers} | bits={res.output_bits} | "
+        f"packfile={res.packfile_mb:.1f} MB | zero_mass_layers={zero_mass_layers} | time={res.elapsed_s:.1f}s"
+    )
+    if res.escaped_layers:
+        print(
+            f"  escaped     : layers={res.escaped_layers} (kept full {res.num_experts_in} experts, "
+            f"{res.escaped_packfile_mb:.1f} MB)"
+        )
+    if res.knowledge_first:
+        mode_desc = "token-0 Knowledge-only + onward Knowledge -> 4 pillars" if res.knowledge_first_token else "per-layer Knowledge -> 4 pillars"
+        coord_desc = f"adaptive {cfg.coord_min_k}..{min(cfg.coord_max_k, res.num_pillars)} (top_p={cfg.coord_top_p})" if res.adaptive_k else f"fixed top-{res.top_k}"
+        loop_desc = f"interlinked (max_loops={res.max_loops}, threshold={res.loop_threshold})" if res.interlinked else "single-pass"
+        print(f"  routing     : 1+4 Knowledge-First ({mode_desc}) | {coord_desc} | {loop_desc}")
+        if res.kl_steps == 0:
+            print(
+                "  [Hint]      : --calibrate-steps 0 kept x-space router centroids for gate(x + k_out). "
+                "Pass --calibrate-steps 32 to distill the 1+4 router + 4+1 pillars."
+            )
+    print(f"  +1 strategy : {res.pillar1_strategy}")
+    print(f"  aligned     : {res.aligned_neurons} | merge_top_m={cfg.merge_top_m} | preserve_norm={cfg.preserve_norm}")
+    if res.kl_steps > 0 and res.kl_initial_loss is not None:
+        distill_mode = "closed-loop sequential" if res.closed_loop_distill else "open-loop"
+        print(f"  Layer distil: {res.kl_steps} steps/layer ({distill_mode}, loss {res.kl_initial_loss:.4f} -> {res.kl_final_loss:.4f})")
+    print(f"  checkpoint  : {res.out_dir}")
+    print(f"  manifest    : {Path(res.out_dir) / 'compression_manifest.json'}")
+
+
+if __name__ == "__main__":
+    main()

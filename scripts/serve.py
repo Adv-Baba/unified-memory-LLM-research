@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from nplus1_moe.moe_runtime import DEFAULT_MAX_UM_GB, DEFAULT_PREFILL_STEP_SIZE
 from nplus1_moe import NPlus1Engine
 
 
@@ -264,7 +265,7 @@ def main():
     parser = argparse.ArgumentParser(description="OpenAI-compatible HTTP API server for nplus1-moe")
     parser.add_argument("--model-dir", required=True, help="Directory created by one-time scripts/convert.py")
     parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1", "16p1"], help="2p1 (2.0 bpw), 4p1 (3.0 bpw), or 16p1 (9.0 bpw FP16)")
-    parser.add_argument("--max-um-gb", type=float, default=12.0, help="Hard Unified Memory cap for expert slab (GB)")
+    parser.add_argument("--max-um-gb", type=float, default=DEFAULT_MAX_UM_GB, help="Hard Unified Memory cap for expert slab (GB)")
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")
     parser.add_argument("--dense-bits", type=int, default=None, choices=[4, 8], help="Optional runtime quantization for BF16 dense core (4 or 8)")
@@ -273,7 +274,7 @@ def main():
     parser.add_argument("--warmth-boost", type=float, default=0.08, help="Context-warmth sorting boost")
     parser.add_argument("--no-zero-sync", action="store_true", help="Disable speculative zero-sync GPU decode")
     parser.add_argument("--context-length", "--ctx", type=int, default=32768, dest="context_length", help="Context window length in tokens (default: 32768)")
-    parser.add_argument("--prefill-step-size", type=int, default=512, help="Tokens per prefill chunk (default: 512)")
+    parser.add_argument("--prefill-step-size", type=int, default=DEFAULT_PREFILL_STEP_SIZE, help="Tokens per prefill chunk")
     parser.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)

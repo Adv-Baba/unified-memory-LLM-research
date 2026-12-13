@@ -6,7 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+# abspath, not resolve(): when backend/ is a symlink into the repo, paths stay relative to the folder it was run from.
+REPO_ROOT = Path(os.path.abspath(__file__)).parent.parent
 
 
 def _env(name: str, default: str) -> str:

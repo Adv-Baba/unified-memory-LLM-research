@@ -1,0 +1,2086 @@
+"""Steps 2-4 of 256 -> 4 + 1 MoE Compression for `nplus1-moe`.
+
+End-to-end pipeline turning a 256-expert `nplus1-moe` checkpoint into a runnable 4 + 1
+(4 specialized pillar experts + 1 always-active Knowledge Pillar) checkpoint that sits
+100% resident in Apple Silicon Unified Memory (zero SSD misses, zero speculative rollbacks):
+
+  Step 1 (`knowledge_pillar.py`):
+    Form the always-active +1 Knowledge Pillar (keep existing `shared_expert` or synthesize
+    from broadly activated routed experts).
+  Step 2 (`CoActivationClusterer`):
+    Run domain-split calibration prompts across the 4 target pillars (Reasoning/Logic,
+    Code/Math, World/Domain Facts, Language/Synthesis), cluster ACTIVE experts first by
+    domain activation + co-activation profile (guaranteeing zero dead/0-mass pillars),
+    then assign any cold experts by router-vector cosine similarity.
+  Step 3 (`FrequencyWeightedMerger`):
+    Merge each cluster's top-M dominant experts into 1 pillar expert using frequency-weighted
+    averaging with neuron permutation alignment AND Frobenius norm restoration (preventing
+    the SwiGLU variance collapse caused by averaging many uncorrelated experts), plus optional
+    wider intermediate dimension (`pillar_intermediate_size`).
+  Step 4 (`collapse_router_gate` + `calibrate_4plus1_routers_kl`):
+    Collapse each layer's `(256, hidden_dim)` router gate into `(4, hidden_dim)` initialized
+    from frequency-weighted cluster centroids, assemble a drop-in `nplus1-moe` checkpoint,
+    and optionally run a 100%-differentiable layer-local MLX distillation pass (immune to
+    attention/GatedDeltaNet CustomKernel VJP limits) updating each layer's 4-way router,
+    per-pillar output scales, and lightweight LoRA adapters on the +1 Knowledge Pillar
+    (folded back cleanly into the saved weights).
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import math
+import os
+import shutil
+import struct
+import time
+from abc import ABC, abstractmethod
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.optimizers as optim
+from mlx.utils import tree_flatten, tree_map
+import numpy as np
+
+from .converters.encoders import EncoderRegistry
+from .knowledge_pillar import (
+    KnowledgePillarBuilder,
+    KnowledgePillarConfig,
+    dequantize_expert_slot,
+    inspect_shared_experts,
+    open_expert_store,
+    subtract_pillar_subspace,
+)
+
+PILLAR_NAMES: tuple[str, ...] = (
+    "reasoning_logic",
+    "code_math",
+    "world_facts",
+    "language_synthesis",
+)
+
+DEFAULT_PILLAR_CALIBRATION_PROMPTS: dict[str, tuple[str, ...]] = {
+    "reasoning_logic": (
+        "All bloops are razzies. All razzies are lazzies. Are all bloops definitely lazzies? Explain step by step.",
+        "Three boxes are labeled Apples, Oranges, and Mixed, but every label is wrong. How can you relabel all three by picking one fruit?",
+        "If it takes 5 machines 5 minutes to make 5 widgets, how long does it take 100 machines to make 100 widgets? Show the reasoning.",
+        "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Explain carefully.",
+        "Solve step by step: 2x + 7 = 19, and verify the answer by substituting x back into the equation.",
+    ),
+    "code_math": (
+        "Write a Python function to find the longest increasing subsequence in O(n log n) time and explain its complexity.",
+        "Solve the recurrence T(n) = 2T(n/2) + n log n and prove the asymptotic bound.",
+        "Implement a thread-safe LRU cache in Python with O(1) get and put operations.",
+        "Write a lock-free single-producer single-consumer ring buffer in C++20 using std::atomic with acquire/release ordering.",
+        "Compute 13 * 27, 19 * 23, and 48 + 37 step by step using place-value decomposition and double-check each product.",
+    ),
+    "world_facts": (
+        "Explain how the Treaty of Westphalia in 1648 shaped the modern concept of state sovereignty.",
+        "Describe the anatomical pathway of blood through the four chambers of the human heart and the lungs.",
+        "Compare the geology and atmospheric composition of Venus, Earth, and Mars.",
+        "Calculate the water flow rate in m^3/s needed to remove 5.4 MW of heat when seawater warms from 4 C to 18 C.",
+    ),
+    "language_synthesis": (
+        "Rewrite this sentence in a warmer, more executive tone: 'The deployment failed because nobody tested the migration script.'",
+        "Summarize the trade-offs between centralized monoliths and distributed microservices in one cohesive paragraph.",
+        "Draft a concise, polite email declining a vendor proposal while keeping the door open for next quarter.",
+        "Summarize a system architecture as strict valid JSON with keys thermal_mw, flow_m3s, and memory_model.",
+    ),
+}
+
+_COPY_SIDECAR_FILES: tuple[str, ...] = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "merges.txt",
+    "chat_template.jinja",
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
+    "gguf_metadata.json",
+)
+
+_PLE_SIDECAR_FILES: tuple[str, ...] = (
+    "ple_iq4nl.gguf",
+    "ple_table.bin",
+)
+
+
+# ---------------------------------------------------------------------------
+# Configuration & Results
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PillarCompressionConfig:
+    """Configuration for 256 -> 4 + 1 MoE compression."""
+
+    num_pillars: int = 4
+    top_k: int = 2  # top-1 or top-2 of the 4 pillars per token (+1 always runs)
+    source_bits: str | None = None  # auto-detect if None
+    output_bits: str = "4p1"  # "4p1" | "2p1" | "16p1"
+    pillar_intermediate_size: int | None = None  # None = keep base moe_intermediate_size (must be % 32 == 0)
+    align_neurons: bool = True  # greedy cosine neuron alignment before averaging
+    merge_top_m: int = 8  # merge top-M highest-mass experts per cluster (0 = all); prevents tail dilution
+    preserve_norm: bool = True  # restore weighted mean Frobenius norm after averaging (prevents SwiGLU collapse)
+    use_calibration: bool = True  # False = fast router-weight-only clustering (zero forward pass)
+    calibration_prompts: dict[str, tuple[str, ...]] = field(
+        default_factory=lambda: dict(DEFAULT_PILLAR_CALIBRATION_PROMPTS)
+    )
+    max_calibration_tokens: int = 192
+    max_layer_io_tokens: int = 1024  # max (x_in, y_teacher) tokens retained per layer for layer-local distillation
+    max_um_gb: float = 10.0  # Memory Guard cap during teacher calibration
+    subtract_synthesized_pillar: bool = False  # subtract +1 subspace from routed experts when +1 was synthesized
+    calibrate_kl_steps: int = 0  # > 0 runs layer-local differentiable distillation on routers + scales + LoRA
+    calibrate_kl_lr: float = 1e-3
+    calibrate_kl_temp: float = 2.0
+    calibrate_lora_rank: int = 16  # LoRA rank on the 4 routed pillars during distillation (0 = routers + scales only)
+    calibrate_shared_lora_rank: int | None = None  # None = auto (0 when keeping pretrained +1 shared_expert, else calibrate_lora_rank)
+    copy_ple: bool = False  # False = symlink large ple_iq4nl.gguf / ple_table.bin to save disk
+    escape_layers: tuple[int, ...] = ()  # MoE layer indices kept uncompressed (e.g. (39,) or (-1,))
+    knowledge_first: bool = True  # True (default 1+4 route) = +1 Knowledge runs first and drives 4-way pillar router: gate(x + k_out)
+    knowledge_first_token: bool = False  # True = token 0 handled by +1 Knowledge alone, token 1+ routed by Knowledge
+    adaptive_k: bool = True  # True = +1 Knowledge coordinates 1..4 pillars dynamically per token (1 at a time up to all 4)
+    coord_top_p: float = 0.85  # Cumulative probability threshold for dynamic 1..4 pillar activation
+    coord_min_k: int = 1  # Minimum active pillars per token in adaptive 1+4 coordination
+    coord_max_k: int = 4  # Maximum active pillars per token (up to all 4 pillars at once)
+    interlinked: bool = True  # True = all 4 pillars interlinked via learned (4, 4) coupling matrix + feedback
+    max_loops: int = 3  # Max iterative refinement loops across interlinked pillars until threshold is met
+    loop_threshold: float = 0.75  # Coordinator confidence threshold to stop looping early (easy tokens exit in 1 loop)
+    loop_tol: float = 0.05  # Relative residual delta tolerance for early loop convergence on r >= 1
+    closed_loop_distill: bool = True  # True = sequential closed-loop distillation on real student activations from layers 0..i-1
+    closed_loop_weight: float = 0.75  # Blend weight on student activations (1 - w on teacher anchor)
+    max_layers: int = 0  # 0 = all MoE layers
+    seed: int = 42
+
+
+@dataclass
+class RoutingProfile:
+    """Per-layer router statistics collected from the base 256-expert model."""
+
+    domain_mass: np.ndarray  # (num_layers, num_experts, num_domains)
+    total_mass: np.ndarray  # (num_layers, num_experts)
+    coact_counts: np.ndarray  # (num_layers, num_experts, num_experts)
+    domain_names: tuple[str, ...]
+    layer_io: list[tuple[np.ndarray, np.ndarray]] = field(default_factory=list)
+    prompt_starts: tuple[int, ...] = ()
+    calibration_samples: tuple[tuple[int, ...], ...] = ()
+    max_per_prompt: int = 0
+    max_layer_io_tokens: int = 0
+
+
+@dataclass
+class LayerCompressionSummary:
+    layer_idx: int
+    cluster_sizes: list[int]
+    cluster_mass_fractions: list[float]
+    d_ff_in: int
+    d_ff_out: int
+
+
+@dataclass
+class PillarCompressionResult:
+    source_dir: str
+    out_dir: str
+    num_layers: int
+    num_experts_in: int
+    num_pillars: int
+    top_k: int
+    output_bits: str
+    packfile_path: str
+    packfile_mb: float
+    pillar1_strategy: str
+    aligned_neurons: bool
+    kl_steps: int
+    kl_initial_loss: float | None
+    kl_final_loss: float | None
+    elapsed_s: float
+    escaped_layers: list[int] = field(default_factory=list)
+    escaped_packfile_mb: float = 0.0
+    knowledge_first: bool = False
+    knowledge_first_token: bool = False
+    adaptive_k: bool = False
+    interlinked: bool = False
+    max_loops: int = 1
+    loop_threshold: float = 0.75
+    closed_loop_distill: bool = False
+    layers: list[LayerCompressionSummary] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Step 2: Calibration Profiling & Co-Activation Expert Clustering
+# ---------------------------------------------------------------------------
+
+class _LayerIOCapture:
+    """Transparent callable wrapper capturing per-layer `(x_in, y_teacher)` pairs in FP16."""
+
+    def __init__(self, orig_mlp: Any, x_buf: list[np.ndarray], y_buf: list[np.ndarray], max_per_prompt: int):
+        self._orig = orig_mlp
+        self._x_buf = x_buf
+        self._y_buf = y_buf
+        self._max_per_prompt = max_per_prompt
+
+    def __call__(self, x: mx.array) -> mx.array:
+        y = self._orig(x)
+        D = x.shape[-1]
+        x_flat = x.reshape(-1, D)
+        y_flat = y.reshape(-1, D)
+        n = x_flat.shape[0]
+        if n > self._max_per_prompt:
+            positions = mx.array(np.linspace(0, n - 1, self._max_per_prompt, dtype=np.int32))
+            x_flat = x_flat[positions]
+            y_flat = y_flat[positions]
+        x_f16 = x_flat.astype(mx.float16)
+        y_f16 = y_flat.astype(mx.float16)
+        mx.eval(x_f16, y_f16)
+        self._x_buf.append(np.asarray(x_f16))
+        self._y_buf.append(np.asarray(y_f16))
+        return y
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._orig, name)
+
+
+def collect_routing_profiles(
+    model_dir: Path,
+    cfg: PillarCompressionConfig,
+    *,
+    capture_layer_io: bool = False,
+) -> RoutingProfile:
+    """Run domain-split calibration prompts through the base model and collect co-activation profiles."""
+    from mlx_lm.generate import generate_step
+    from .moe_runtime import configure_dynamic_slab, load_nplus1_model
+
+    bits = cfg.source_bits
+    if bits is None:
+        for cand in ("4p1", "2p1", "16p1"):
+            if list(model_dir.glob(f"*{cand}bit*.bin")):
+                bits = cand
+                break
+    if bits is None:
+        raise FileNotFoundError(f"No expert packfile found in {model_dir}")
+
+    domain_names = tuple(cfg.calibration_prompts.keys())
+    num_domains = len(domain_names)
+    total_prompts = max(1, sum(len(v) for v in cfg.calibration_prompts.values()))
+    max_per_prompt = max(8, math.ceil(cfg.max_layer_io_tokens / total_prompts))
+
+    model, tokenizer, store, moes, _ = load_nplus1_model(
+        model_dir,
+        mode=bits,
+        top_p=1.0,
+        min_k=1,
+        entropy_pruning=False,
+        warmth_boost=0.0,
+        zero_sync=False,
+    )
+    try:
+        configure_dynamic_slab(moes, store, max_um_gb=cfg.max_um_gb, model=model)
+        samples = []
+        for dom_idx, dom_name in enumerate(domain_names):
+            for prompt in cfg.calibration_prompts[dom_name]:
+                if capture_layer_io and getattr(tokenizer, "chat_template", None):
+                    messages = [
+                        {"role": "system", "content": "You are a helpful, concise AI assistant."},
+                        {"role": "user", "content": prompt},
+                    ]
+                    ids = list(tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True))
+                    ids = ids[:cfg.max_calibration_tokens]
+                    budget = min(32, cfg.max_calibration_tokens - len(ids))
+                    if budget > 0:
+                        for tok, _ in generate_step(mx.array(ids), model, max_tokens=budget):
+                            ids.append(tok)
+                            if tok in tokenizer.eos_token_ids:
+                                break
+                else:
+                    ids = tokenizer.encode(prompt)[:cfg.max_calibration_tokens]
+                if len(ids) >= 2:
+                    samples.append((dom_idx, ids))
+        container = model.model if (hasattr(model, "model") and hasattr(model.model, "layers")) else model
+        num_layers = len(moes)
+        num_experts = moes[0].num_experts if moes else 0
+        domain_mass = np.zeros((num_layers, num_experts, num_domains), dtype=np.float64)
+        total_mass = np.zeros((num_layers, num_experts), dtype=np.float64)
+        coact_counts = np.zeros((num_layers, num_experts, num_experts), dtype=np.float64)
+        active_domain = [0]
+
+        io_x_bufs: list[list[np.ndarray]] = [[] for _ in range(num_layers)]
+        io_y_bufs: list[list[np.ndarray]] = [[] for _ in range(num_layers)]
+
+        orig_calls = []
+        orig_mlps = []
+        for idx, m in enumerate(moes):
+            orig_fn = m.forward_routed
+
+            def _make_hook(layer_pos: int, fn):
+                def _hooked(x_flat: mx.array, inds: mx.array, weights: mx.array) -> mx.array:
+                    mx.eval(inds, weights)
+                    idx_np = np.asarray(inds, dtype=np.int32)
+                    w_np = np.asarray(weights.astype(mx.float32), dtype=np.float64)
+                    dom = active_domain[0]
+                    flat_i = idx_np.ravel()
+                    flat_w = w_np.ravel()
+                    np.add.at(domain_mass[layer_pos, :, dom], flat_i, flat_w)
+                    np.add.at(total_mass[layer_pos], flat_i, flat_w)
+                    if idx_np.ndim == 2 and idx_np.shape[1] > 1:
+                        T_tok, K_tok = idx_np.shape
+                        for t in range(T_tok):
+                            row_e = idx_np[t]
+                            for a in range(K_tok):
+                                ea = int(row_e[a])
+                                for b in range(a + 1, K_tok):
+                                    eb = int(row_e[b])
+                                    coact_counts[layer_pos, ea, eb] += 1.0
+                                    coact_counts[layer_pos, eb, ea] += 1.0
+                    return fn(x_flat, inds, weights)
+
+                return _hooked
+
+            orig_calls.append((m, orig_fn))
+            m.forward_routed = _make_hook(idx, orig_fn)  # type: ignore[method-assign]
+            if capture_layer_io:
+                orig_mlps.append((m.layer_idx, container.layers[m.layer_idx].mlp))
+                container.layers[m.layer_idx].mlp = _LayerIOCapture(
+                    m, io_x_bufs[idx], io_y_bufs[idx], max_per_prompt=max_per_prompt
+                )
+
+        for dom_idx, token_ids in samples:
+            active_domain[0] = dom_idx
+            inp = mx.array([token_ids], dtype=mx.int32)
+            logits = model(inp)
+            mx.eval(logits)
+            mx.clear_cache()
+
+        for m, orig_fn in orig_calls:
+            m.forward_routed = orig_fn  # type: ignore[method-assign]
+        for l_idx, orig_m in orig_mlps:
+            container.layers[l_idx].mlp = orig_m
+
+        layer_io: list[tuple[np.ndarray, np.ndarray]] = []
+        if capture_layer_io:
+            for idx in range(num_layers):
+                if io_x_bufs[idx]:
+                    x_cat = np.concatenate(io_x_bufs[idx], axis=0)[: cfg.max_layer_io_tokens]
+                    y_cat = np.concatenate(io_y_bufs[idx], axis=0)[: cfg.max_layer_io_tokens]
+                    layer_io.append((x_cat, y_cat))
+                else:
+                    layer_io.append((np.zeros((0, 0), dtype=np.float16), np.zeros((0, 0), dtype=np.float16)))
+
+        starts = []
+        offset = 0
+        for prompt_rows in io_x_bufs[0] if io_x_bufs else ():
+            if offset >= cfg.max_layer_io_tokens:
+                break
+            starts.append(offset)
+            offset += len(prompt_rows)
+        return RoutingProfile(
+            domain_mass=domain_mass,
+            total_mass=total_mass,
+            coact_counts=coact_counts,
+            domain_names=domain_names,
+            layer_io=layer_io,
+            prompt_starts=tuple(starts),
+            calibration_samples=tuple(tuple(int(t) for t in ids) for _dom, ids in samples),
+            max_per_prompt=int(max_per_prompt),
+            max_layer_io_tokens=int(cfg.max_layer_io_tokens),
+        )
+    finally:
+        store.close()
+        mx.clear_cache()
+
+
+class ExpertClusterer(ABC):
+    """Strategy interface for grouping `N` routed experts into `P` pillar clusters."""
+
+    @abstractmethod
+    def cluster_layer(
+        self,
+        domain_mass: np.ndarray | None,
+        coact_counts: np.ndarray | None,
+        router_weight: np.ndarray,
+        num_pillars: int = 4,
+        seed: int = 42,
+    ) -> np.ndarray:
+        """Return integer cluster assignments of shape `(num_experts,)` in `0..num_pillars-1`."""
+
+
+def _l2_normalize_rows(X: np.ndarray, eps: float = 1e-8) -> np.ndarray:
+    norms = np.linalg.norm(X, axis=1, keepdims=True)
+    return X / np.maximum(norms, eps)
+
+
+class CoActivationClusterer(ExpertClusterer):
+    """Active-first mass-balanced spherical k-means (zero dead/0-mass pillars and no 75% mega-pillar)."""
+
+    def __init__(
+        self,
+        coact_rank: int = 16,
+        router_weight_blend: float = 0.25,
+        max_iters: int = 40,
+        mass_balance: float = 0.65,
+    ):
+        self.coact_rank = int(coact_rank)
+        self.router_weight_blend = float(router_weight_blend)
+        self.max_iters = int(max_iters)
+        self.mass_balance = float(mass_balance)
+
+    def _run_spherical_kmeans(
+        self,
+        feats: np.ndarray,
+        num_pillars: int,
+        seeds: list[int],
+        rng: np.random.Generator,
+        sample_weights: np.ndarray | None = None,
+    ) -> np.ndarray:
+        n = feats.shape[0]
+        if not seeds:
+            seeds = [int(rng.integers(0, n))]
+        while len(seeds) < num_pillars:
+            sim = feats @ feats[seeds].T
+            min_dist = 1.0 - np.max(sim, axis=1)
+            min_dist[seeds] = -1.0
+            seeds.append(int(np.argmax(min_dist)))
+
+        centroids = feats[seeds].copy()
+        labels = np.zeros((n,), dtype=np.int32)
+
+        w_norm: np.ndarray | None = None
+        if sample_weights is not None:
+            w_arr = np.maximum(np.asarray(sample_weights, dtype=np.float64), 0.0)
+            w_sum = float(w_arr.sum())
+            if w_sum > 0.0:
+                w_norm = w_arr / w_sum
+        target_mass = 1.0 / max(num_pillars, 1)
+        assign_order = np.argsort(-w_norm) if w_norm is not None else None
+
+        for _ in range(self.max_iters):
+            sims = feats @ centroids.T
+            if w_norm is not None and self.mass_balance > 0.0 and assign_order is not None:
+                new_labels = np.empty((n,), dtype=np.int32)
+                pillar_mass = np.zeros((num_pillars,), dtype=np.float64)
+                for idx in assign_order:
+                    overload = np.maximum(0.0, pillar_mass - target_mass) / target_mass
+                    adj = sims[idx] - self.mass_balance * overload
+                    p_best = int(np.argmax(adj))
+                    new_labels[idx] = p_best
+                    pillar_mass[p_best] += float(w_norm[idx])
+            else:
+                new_labels = np.argmax(sims, axis=1).astype(np.int32)
+            for p in range(num_pillars):
+                if not np.any(new_labels == p):
+                    new_labels[int(np.argmax(sims[:, p]))] = p
+            if np.array_equal(new_labels, labels):
+                break
+            labels = new_labels
+            for p in range(num_pillars):
+                mask = labels == p
+                if w_norm is not None and float(w_norm[mask].sum()) > 0.0:
+                    pw = w_norm[mask]
+                    c = (feats[mask] * (pw / float(pw.sum()))[:, None]).sum(axis=0)
+                else:
+                    c = feats[mask].mean(axis=0)
+                nrm = float(np.linalg.norm(c))
+                centroids[p] = c / nrm if nrm > 1e-8 else feats[seeds[p]]
+        return labels
+
+    def cluster_layer(
+        self,
+        domain_mass: np.ndarray | None,
+        coact_counts: np.ndarray | None,
+        router_weight: np.ndarray,
+        num_pillars: int = 4,
+        seed: int = 42,
+    ) -> np.ndarray:
+        E = router_weight.shape[0]
+        if num_pillars >= E:
+            return np.arange(E, dtype=np.int32) % num_pillars
+
+        rng = np.random.default_rng(seed)
+        r_feat = _l2_normalize_rows(np.asarray(router_weight, dtype=np.float32))
+
+        active_mask = np.zeros((E,), dtype=bool)
+        if domain_mass is not None and float(domain_mass.sum()) > 0.0:
+            active_mask |= np.asarray(domain_mass, dtype=np.float64).sum(axis=1) > 0.0
+        if coact_counts is not None and float(coact_counts.sum()) > 0.0:
+            active_mask |= np.asarray(coact_counts, dtype=np.float64).sum(axis=1) > 0.0
+
+        active_idx = np.where(active_mask)[0]
+
+        # If we have enough active experts, cluster ONLY active experts first so NO pillar is ever 0-mass!
+        if len(active_idx) >= num_pillars:
+            parts: list[np.ndarray] = []
+            seeds: list[int] = []
+
+            if domain_mass is not None and float(domain_mass.sum()) > 0.0:
+                dm_a = np.asarray(domain_mass[active_idx], dtype=np.float32)
+                dom_totals = np.maximum(dm_a.sum(axis=0, keepdims=True), 1e-8)
+                dm_rel = dm_a / dom_totals
+                parts.append(_l2_normalize_rows(dm_rel) * 1.5)
+                if dm_rel.shape[1] >= num_pillars:
+                    for p in range(num_pillars):
+                        order = np.argsort(-dm_rel[:, p])
+                        for cand in order:
+                            if int(cand) not in seeds:
+                                seeds.append(int(cand))
+                                break
+
+            if coact_counts is not None and float(coact_counts.sum()) > 0.0:
+                C_a = np.asarray(coact_counts[np.ix_(active_idx, active_idx)], dtype=np.float32)
+                if float(C_a.sum()) > 0.0:
+                    deg = np.sqrt(np.maximum(C_a.sum(axis=1, keepdims=True), 1e-8))
+                    C_norm = C_a / (deg * deg.T)
+                    u, s, _vt = np.linalg.svd(C_norm, full_matrices=False)
+                    k = min(self.coact_rank, len(s))
+                    parts.append(_l2_normalize_rows(u[:, :k] * np.sqrt(np.maximum(s[:k], 0.0))) * 1.0)
+
+            parts.append(r_feat[active_idx] * self.router_weight_blend)
+            active_feats = _l2_normalize_rows(np.concatenate(parts, axis=1))
+            active_mass = (
+                np.asarray(domain_mass[active_idx], dtype=np.float64).sum(axis=1)
+                if (domain_mass is not None and float(domain_mass.sum()) > 0.0)
+                else None
+            )
+            active_labels = self._run_spherical_kmeans(
+                active_feats, num_pillars, seeds, rng, sample_weights=active_mass
+            )
+
+            labels = np.full((E,), -1, dtype=np.int32)
+            labels[active_idx] = active_labels
+
+            # Assign any cold experts to the nearest active pillar's router centroid
+            cold_idx = np.where(~active_mask)[0]
+            if len(cold_idx) > 0:
+                r_centroids = np.zeros((num_pillars, r_feat.shape[1]), dtype=np.float32)
+                for p in range(num_pillars):
+                    members = active_idx[active_labels == p]
+                    c = r_feat[members].mean(axis=0)
+                    nrm = float(np.linalg.norm(c))
+                    r_centroids[p] = c / nrm if nrm > 1e-8 else r_feat[members[0]]
+                cold_sims = r_feat[cold_idx] @ r_centroids.T
+                labels[cold_idx] = np.argmax(cold_sims, axis=1).astype(np.int32)
+            return labels
+
+        # Fallback: router-weight-only clustering
+        return self._run_spherical_kmeans(r_feat, num_pillars, [], rng)
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Neuron Permutation Alignment & Norm-Preserving Cluster Merging
+# ---------------------------------------------------------------------------
+
+def align_expert_neurons(
+    wg_ref: np.ndarray,
+    wu_ref: np.ndarray,
+    wd_ref: np.ndarray,
+    wg: np.ndarray,
+    wu: np.ndarray,
+    wd: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Align intermediate neurons of `(wg, wu, wd)` to reference `(wg_ref, wu_ref, wd_ref)`."""
+    d_ff = wg_ref.shape[0]
+    ref_sig = _l2_normalize_rows(np.concatenate([wg_ref, wu_ref, wd_ref.T], axis=1))
+    cur_sig = _l2_normalize_rows(np.concatenate([wg, wu, wd.T], axis=1))
+    sim = ref_sig @ cur_sig.T
+
+    row_order = np.argsort(-np.max(sim, axis=1))
+    used = np.zeros((d_ff,), dtype=bool)
+    perm = np.empty((d_ff,), dtype=np.int32)
+    for r in row_order:
+        row_scores = sim[r].copy()
+        row_scores[used] = -2.0
+        best_c = int(np.argmax(row_scores))
+        perm[r] = best_c
+        used[best_c] = True
+
+    return wg[perm], wu[perm], wd[:, perm]
+
+
+def _restore_frobenius_norm(merged: np.ndarray, target_norm: float) -> np.ndarray:
+    cur_norm = float(np.linalg.norm(merged))
+    if cur_norm > 1e-8 and target_norm > 1e-8:
+        return (merged * (target_norm / cur_norm)).astype(np.float32)
+    return merged.astype(np.float32)
+
+
+class ClusterMerger(ABC):
+    """Strategy interface for merging a cluster of experts into a single pillar expert."""
+
+    @abstractmethod
+    def merge_cluster(
+        self,
+        experts: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+        weights: np.ndarray,
+        *,
+        target_d_ff: int | None = None,
+        align_neurons: bool = True,
+        merge_top_m: int = 8,
+        preserve_norm: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Merge a list of `(gate, up, down)` FP32 tuples into one `(gate, up, down)` pillar."""
+
+
+class FrequencyWeightedMerger(ClusterMerger):
+    """Top-M dominant frequency-weighted merger with neuron alignment & Frobenius norm restoration."""
+
+    def _merge_single_width(
+        self,
+        experts: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+        weights: np.ndarray,
+        *,
+        align_neurons: bool,
+        merge_top_m: int,
+        preserve_norm: bool,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
+        if float(w.sum()) <= 0.0:
+            w = np.ones((len(experts),), dtype=np.float64)
+
+        # Restrict to top-M dominant experts so dozens of cold tail experts don't wash out signal
+        if merge_top_m > 0 and len(experts) > merge_top_m:
+            top_idx = np.argsort(-w)[:merge_top_m]
+            experts = [experts[int(i)] for i in top_idx]
+            w = w[top_idx]
+
+        w = w + 1e-4 * float(w.mean())
+        w = w / float(w.sum())
+
+        anchor_idx = int(np.argmax(w))
+        wg_ref, wu_ref, wd_ref = experts[anchor_idx]
+
+        wg_acc = np.zeros_like(wg_ref, dtype=np.float64)
+        wu_acc = np.zeros_like(wu_ref, dtype=np.float64)
+        wd_acc = np.zeros_like(wd_ref, dtype=np.float64)
+        target_g_norm = 0.0
+        target_u_norm = 0.0
+        target_d_norm = 0.0
+
+        for idx, (wg, wu, wd) in enumerate(experts):
+            if align_neurons and idx != anchor_idx:
+                wg, wu, wd = align_expert_neurons(wg_ref, wu_ref, wd_ref, wg, wu, wd)
+            alpha = float(w[idx])
+            wg_acc += alpha * wg
+            wu_acc += alpha * wu
+            wd_acc += alpha * wd
+            if preserve_norm:
+                target_g_norm += alpha * float(np.linalg.norm(wg))
+                target_u_norm += alpha * float(np.linalg.norm(wu))
+                target_d_norm += alpha * float(np.linalg.norm(wd))
+
+        if preserve_norm:
+            return (
+                _restore_frobenius_norm(wg_acc, target_g_norm),
+                _restore_frobenius_norm(wu_acc, target_u_norm),
+                _restore_frobenius_norm(wd_acc, target_d_norm),
+            )
+        return wg_acc.astype(np.float32), wu_acc.astype(np.float32), wd_acc.astype(np.float32)
+
+    def merge_cluster(
+        self,
+        experts: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+        weights: np.ndarray,
+        *,
+        target_d_ff: int | None = None,
+        align_neurons: bool = True,
+        merge_top_m: int = 8,
+        preserve_norm: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not experts:
+            raise ValueError("Cannot merge an empty expert cluster")
+        base_d_ff = experts[0][0].shape[0]
+        out_d_ff = base_d_ff if (target_d_ff is None or target_d_ff == base_d_ff) else int(target_d_ff)
+
+        if out_d_ff == base_d_ff:
+            return self._merge_single_width(
+                experts,
+                weights,
+                align_neurons=align_neurons,
+                merge_top_m=merge_top_m,
+                preserve_norm=preserve_norm,
+            )
+
+        if out_d_ff % base_d_ff != 0:
+            raise ValueError(
+                f"pillar_intermediate_size ({out_d_ff}) must be a multiple of base moe_intermediate_size ({base_d_ff})"
+            )
+
+        k_sub = out_d_ff // base_d_ff
+        w_all = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
+        order = np.argsort(-w_all)
+        g_blocks, u_blocks, d_blocks_raw = [], [], []
+        sub_masses: list[float] = []
+        d_model = experts[0][0].shape[1]
+        for s in range(k_sub):
+            sub_indices = order[s::k_sub]
+            if len(sub_indices) == 0:
+                # Avoid duplicating an expert (100% correlated copies would amplify output by sqrt(k_sub))
+                g_blocks.append(np.zeros((base_d_ff, d_model), dtype=np.float32))
+                u_blocks.append(np.zeros((base_d_ff, d_model), dtype=np.float32))
+                d_blocks_raw.append(np.zeros((d_model, base_d_ff), dtype=np.float32))
+                sub_masses.append(0.0)
+                continue
+            sub_experts = [experts[int(i)] for i in sub_indices]
+            sub_weights = np.asarray([w_all[int(i)] for i in sub_indices], dtype=np.float64)
+            wg_b, wu_b, wd_b = self._merge_single_width(
+                sub_experts,
+                sub_weights,
+                align_neurons=align_neurons,
+                merge_top_m=merge_top_m,
+                preserve_norm=preserve_norm,
+            )
+            g_blocks.append(wg_b)
+            u_blocks.append(wu_b)
+            d_blocks_raw.append(wd_b)
+            kept_w = sub_weights[:merge_top_m] if (merge_top_m > 0 and len(sub_weights) > merge_top_m) else sub_weights
+            sub_masses.append(float(kept_w.sum()) if float(kept_w.sum()) > 0.0 else 1.0)
+
+        # L2-normalized mass weights: sum(alpha_s^2) == 1 preserves output RMS across uncorrelated sub-blocks
+        # while keeping dominant experts at full strength instead of crushing them to 1/sqrt(k_sub).
+        m_arr = np.asarray(sub_masses, dtype=np.float64)
+        pos_mask = m_arr > 0.0
+        if np.any(pos_mask):
+            mean_pos = float(m_arr[pos_mask].mean())
+            m_eff = np.where(pos_mask, m_arr + 0.1 * mean_pos, 0.0)
+            l2 = float(np.linalg.norm(m_eff))
+            alphas = (m_eff / l2) if l2 > 1e-12 else np.where(pos_mask, 1.0 / math.sqrt(float(pos_mask.sum())), 0.0)
+        else:
+            alphas = np.zeros((k_sub,), dtype=np.float64)
+        d_blocks = [(wd_b * float(alphas[s])).astype(np.float32) for s, wd_b in enumerate(d_blocks_raw)]
+
+        return (
+            np.concatenate(g_blocks, axis=0).astype(np.float32),
+            np.concatenate(u_blocks, axis=0).astype(np.float32),
+            np.concatenate(d_blocks, axis=1).astype(np.float32),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Step 4: Router Collapse (256 -> 4) & Differentiable KL Calibration
+# ---------------------------------------------------------------------------
+
+def collapse_router_gate(
+    gate_weight: np.ndarray,
+    cluster_ids: np.ndarray,
+    expert_weights: np.ndarray | None = None,
+    num_pillars: int = 4,
+) -> np.ndarray:
+    """Collapse a `(num_experts, hidden_dim)` router gate into `(num_pillars, hidden_dim)`."""
+    W = np.asarray(gate_weight, dtype=np.float32)
+    E, D = W.shape
+    if expert_weights is None:
+        ew = np.ones((E,), dtype=np.float64)
+    else:
+        ew = np.maximum(np.asarray(expert_weights, dtype=np.float64), 0.0)
+        ew = ew + 1e-4 * max(float(ew.mean()), 1e-6)
+
+    orig_mean_norm = float(np.mean(np.linalg.norm(W, axis=1)))
+    out = np.zeros((num_pillars, D), dtype=np.float32)
+    for p in range(num_pillars):
+        mask = cluster_ids == p
+        if not np.any(mask):
+            out[p] = W.mean(axis=0)
+            continue
+        mw = ew[mask]
+        mw = mw / float(mw.sum())
+        centroid = (W[mask] * mw[:, None]).sum(axis=0)
+        c_norm = float(np.linalg.norm(centroid))
+        if c_norm > 1e-8 and orig_mean_norm > 1e-8:
+            centroid = centroid * (orig_mean_norm / c_norm)
+        out[p] = centroid.astype(np.float32)
+    return out
+
+
+def _ste_q16p1(W: mx.array) -> mx.array:
+    """Straight-through 16+1-bit (16:32 sorted sparse + exact FP16 kept weights) fake quantization."""
+    orig_shape = W.shape
+    if orig_shape[-1] % 32 != 0:
+        return W
+    W_blk = W.reshape(*orig_shape[:-1], orig_shape[-1] // 32, 32)
+    abs_w = mx.abs(W_blk)
+    kth = mx.sort(abs_w, axis=-1)[..., 16:17]
+    mask = abs_w >= kth
+    w_f16 = W_blk.astype(mx.float16).astype(W.dtype)
+    w_q = mx.where(mask, w_f16, mx.array(0.0, dtype=W.dtype)).reshape(orig_shape)
+    return W + mx.stop_gradient(w_q - W)
+
+
+def _ste_q4p1(W: mx.array) -> mx.array:
+    """Straight-through 4+1-bit (16:32 sorted sparse + 4-bit row-scaled) fake quantization."""
+    orig_shape = W.shape
+    if orig_shape[-1] % 32 != 0:
+        return W
+    W_blk = W.reshape(*orig_shape[:-1], orig_shape[-1] // 32, 32)
+    abs_w = mx.abs(W_blk)
+    # 16th largest magnitude per 32-weight block (index 16 in ascending order)
+    kth = mx.sort(abs_w, axis=-1)[..., 16:17]
+    mask = abs_w >= kth
+    active = mx.where(mask, W_blk, mx.array(0.0, dtype=W.dtype))
+    row_max = mx.max(mx.abs(active), axis=(-2, -1), keepdims=True) + 1e-8
+    scale = row_max / 7.5
+    q = mx.clip(mx.round(active / scale + 7.5), 0.0, 15.0)
+    w_q = mx.where(mask, (q - 7.5) * scale, mx.array(0.0, dtype=W.dtype)).reshape(orig_shape)
+    return W + mx.stop_gradient(w_q - W)
+
+
+def _dequantize_linear_module_weight(mod: nn.Module) -> tuple[mx.array, mx.Dtype]:
+    """Return dense FP32 weight and target save dtype for a Linear or QuantizedLinear module."""
+    if hasattr(mod, "scales"):
+        w_fp = mx.dequantize(
+            mod.weight,
+            mod.scales,
+            getattr(mod, "biases", None),
+            group_size=getattr(mod, "group_size", 64),
+            bits=getattr(mod, "bits", 4),
+        ).astype(mx.float32)
+        return w_fp, mx.bfloat16
+    return mod.weight.astype(mx.float32), mod.weight.dtype
+
+
+class _LoRALinear(nn.Module):
+    """Lightweight trainable LoRA wrapper around a frozen Linear/QuantizedLinear projection."""
+
+    def __init__(self, base: nn.Module, rank: int = 16, alpha: float | None = None):
+        super().__init__()
+        self.base = base
+        self.base.freeze()
+        w_fp, target_dtype = _dequantize_linear_module_weight(base)
+        self._target_dtype = target_dtype
+        out_dim, in_dim = w_fp.shape
+        self.scale = (float(alpha) / max(rank, 1)) if alpha is not None else 1.0
+        self.lora_a = mx.random.normal((rank, in_dim), dtype=mx.float32) * (1.0 / math.sqrt(in_dim))
+        self.lora_b = mx.zeros((out_dim, rank), dtype=mx.float32)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        y = self.base(x)
+        dx = ((x.astype(mx.float32) @ self.lora_a.T) @ self.lora_b.T) * self.scale
+        return y + dx.astype(y.dtype)
+
+    def merged_weight(self) -> mx.array:
+        w_fp, _ = _dequantize_linear_module_weight(self.base)
+        delta = (self.lora_b @ self.lora_a) * self.scale
+        return (w_fp + delta).astype(self._target_dtype)
+
+
+def adaptive_coord_probs(
+    logits: mx.array,
+    *,
+    coord_top_p: float = 0.85,
+    coord_min_k: int = 1,
+    coord_max_k: int | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Coordinated 1..P adaptive pillar selection driven by +1 Knowledge.
+
+    Activates the minimal subset of 1..P pillars (1 at a time up to all P) whose cumulative
+    router probability reaches `coord_top_p`, returning `(renormalized_probs, top1_confidence)`.
+    """
+    P = logits.shape[-1]
+    min_k = max(1, min(int(coord_min_k), P))
+    max_k = P if coord_max_k is None else max(min_k, min(int(coord_max_k), P))
+    p_full = mx.softmax(logits.astype(mx.float32), axis=-1)
+    conf = mx.max(p_full, axis=-1)
+    if min_k == P and max_k == P:
+        return p_full, conf
+
+    order = mx.stop_gradient(mx.argsort(-p_full, axis=-1))
+    p_sorted = mx.take_along_axis(p_full, order, axis=-1)
+    cum_prev = mx.cumsum(p_sorted, axis=-1) - p_sorted
+    ranks = mx.arange(P, dtype=mx.int32)
+    keep_sorted = (ranks < min_k) | ((cum_prev < float(coord_top_p)) & (ranks < max_k))
+
+    inv_one_hot = mx.arange(P, dtype=order.dtype) == order[..., None]
+    keep_orig = mx.any(keep_sorted[..., None] & inv_one_hot, axis=-2)
+    p_masked = mx.where(keep_orig, p_full, mx.array(0.0, dtype=mx.float32))
+    p_norm = p_masked / (mx.sum(p_masked, axis=-1, keepdims=True) + 1e-9)
+    return p_norm, conf
+
+
+def build_pillar_link_matrix(pillar_link: mx.array) -> mx.array:
+    """Build bounded `(P, P)` inter-pillar coupling matrix `I + 0.5 * tanh(off_diag(pillar_link))`."""
+    P = pillar_link.shape[0]
+    eye = mx.eye(P, dtype=mx.float32)
+    return eye + mx.tanh(pillar_link.astype(mx.float32)) * 0.5 * (1.0 - eye)
+
+
+class _Differentiable4P1MoE(nn.Module):
+    """100% differentiable dense-MLX 1+4 / 4+1 MoE with coordinated 1..4 routing, interlinking & iterative loops."""
+
+    def __init__(
+        self,
+        orig_moe: Any,
+        wg_stack: mx.array,  # (P, d_ff, D) float16/float32
+        wu_stack: mx.array,  # (P, d_ff, D) float16/float32
+        wd_stack: mx.array,  # (P, D, d_ff) float16/float32
+        lora_rank: int = 16,
+        shared_lora_rank: int | None = None,
+        knowledge_first: bool = True,
+        knowledge_first_token: bool = False,
+        quant_bits: str = "4p1",
+        adaptive_k: bool = False,
+        coord_top_p: float = 0.85,
+        coord_min_k: int = 1,
+        coord_max_k: int | None = None,
+        interlinked: bool = False,
+        max_loops: int = 1,
+        loop_threshold: float = 0.75,
+        loop_tol: float = 0.05,
+    ):
+        super().__init__()
+        self.layer_idx = orig_moe.layer_idx
+        self.num_experts = orig_moe.num_experts
+        self.top_k = orig_moe.top_k
+        self.gate = orig_moe.gate
+        if hasattr(self.gate, "scales"):
+            w_g, _ = _dequantize_linear_module_weight(self.gate)
+            has_b = getattr(self.gate, "bias", None) is not None
+            new_gate = nn.Linear(w_g.shape[1], w_g.shape[0], bias=has_b)
+            new_gate.weight = w_g
+            if has_b:
+                new_gate.bias = self.gate.bias.astype(mx.float32)
+            self.gate = new_gate
+        else:
+            if hasattr(self.gate, "weight") and self.gate.weight.dtype != mx.float32:
+                self.gate.weight = self.gate.weight.astype(mx.float32)
+            if hasattr(self.gate, "bias") and self.gate.bias is not None and self.gate.bias.dtype != mx.float32:
+                self.gate.bias = self.gate.bias.astype(mx.float32)
+        self.shared_expert = orig_moe.shared_expert
+        self.shared_expert_gate = orig_moe.shared_expert_gate
+        if self.shared_expert_gate is not None:
+            if hasattr(self.shared_expert_gate, "scales"):
+                w_sg, _ = _dequantize_linear_module_weight(self.shared_expert_gate)
+                has_sb = getattr(self.shared_expert_gate, "bias", None) is not None
+                new_sg = nn.Linear(w_sg.shape[1], w_sg.shape[0], bias=has_sb)
+                new_sg.weight = w_sg
+                if has_sb:
+                    new_sg.bias = self.shared_expert_gate.bias.astype(mx.float32)
+                self.shared_expert_gate = new_sg
+            else:
+                if hasattr(self.shared_expert_gate, "weight") and self.shared_expert_gate.weight.dtype != mx.float32:
+                    self.shared_expert_gate.weight = self.shared_expert_gate.weight.astype(mx.float32)
+                if (
+                    hasattr(self.shared_expert_gate, "bias")
+                    and self.shared_expert_gate.bias is not None
+                    and self.shared_expert_gate.bias.dtype != mx.float32
+                ):
+                    self.shared_expert_gate.bias = self.shared_expert_gate.bias.astype(mx.float32)
+        self.knowledge_first = bool(knowledge_first or knowledge_first_token)
+        self.knowledge_first_token = bool(knowledge_first_token)
+        self.quant_bits = str(quant_bits)
+        self.adaptive_k = bool(adaptive_k)
+        self.coord_top_p = float(coord_top_p)
+        self.coord_min_k = max(1, min(int(coord_min_k), self.num_experts))
+        self.coord_max_k = (
+            self.num_experts
+            if coord_max_k is None
+            else max(self.coord_min_k, min(int(coord_max_k), self.num_experts))
+        )
+        self.interlinked = bool(interlinked)
+        self.max_loops = max(1, int(max_loops)) if self.interlinked else 1
+        self.loop_threshold = float(loop_threshold)
+        self.loop_tol = float(loop_tol)
+
+        # Keep base merged pillar matrices FROZEN in FP32 so pretrained features are never overwritten
+        self.wg_stack = wg_stack.astype(mx.float32)
+        self.wu_stack = wu_stack.astype(mx.float32)
+        self.wd_stack = wd_stack.astype(mx.float32)
+        # Trainable per-pillar output gain (corrects any residual SwiGLU amplitude shift)
+        self.pillar_scale = mx.ones((self.num_experts,), dtype=mx.float32)
+        # Learned (P, P) inter-pillar coupling matrix + iterative refinement loop gains
+        init_link = getattr(orig_moe, "pillar_link", None)
+        if init_link is not None and init_link.shape == (self.num_experts, self.num_experts):
+            self.pillar_link = init_link.astype(mx.float32)
+        else:
+            self.pillar_link = mx.zeros((self.num_experts, self.num_experts), dtype=mx.float32)
+        init_ls = getattr(orig_moe, "loop_scales", None)
+        if init_ls is not None and init_ls.shape == (self.max_loops,):
+            self.loop_scales = init_ls.astype(mx.float32)
+        else:
+            self.loop_scales = mx.array(
+                [1.0] + [0.25 / (2 ** (r - 1)) for r in range(1, self.max_loops)], dtype=mx.float32
+            )
+        init_fb = getattr(orig_moe, "loop_feedback", None)
+        if init_fb is not None and init_fb.size == 1:
+            self.loop_feedback = init_fb.reshape(1).astype(mx.float32)
+        else:
+            self.loop_feedback = mx.array([0.25], dtype=mx.float32)
+
+        # Lightweight LoRA adapters on all P routed pillars (folded back into base weights before packing)
+        self.has_pillar_lora = False
+        self.pillar_lora_scale = 1.0
+        if lora_rank > 0:
+            P, d_ff, D = self.wg_stack.shape
+            r = min(int(lora_rank), d_ff, D)
+            self.wg_lora_a = mx.random.normal((P, r, D), dtype=mx.float32) * (1.0 / math.sqrt(D))
+            self.wg_lora_b = mx.zeros((P, d_ff, r), dtype=mx.float32)
+            self.wu_lora_a = mx.random.normal((P, r, D), dtype=mx.float32) * (1.0 / math.sqrt(D))
+            self.wu_lora_b = mx.zeros((P, d_ff, r), dtype=mx.float32)
+            self.wd_lora_a = mx.random.normal((P, r, d_ff), dtype=mx.float32) * (1.0 / math.sqrt(d_ff))
+            self.wd_lora_b = mx.zeros((P, D, r), dtype=mx.float32)
+            self.has_pillar_lora = True
+
+        self.has_lora = False
+        eff_shared_rank = lora_rank if shared_lora_rank is None else int(shared_lora_rank)
+        if self.shared_expert is not None and eff_shared_rank > 0:
+            self.shared_expert.gate_proj = _LoRALinear(self.shared_expert.gate_proj, rank=eff_shared_rank)
+            self.shared_expert.up_proj = _LoRALinear(self.shared_expert.up_proj, rank=eff_shared_rank)
+            self.shared_expert.down_proj = _LoRALinear(self.shared_expert.down_proj, rank=eff_shared_rank)
+            self.has_lora = True
+
+    def merged_pillar_weights(self) -> tuple[mx.array, mx.array, mx.array]:
+        """Fold pillar LoRA deltas back into the frozen base `(wg_stack, wu_stack, wd_stack)`."""
+        if not self.has_pillar_lora:
+            return self.wg_stack, self.wu_stack, self.wd_stack
+        s = self.pillar_lora_scale
+        wg = self.wg_stack + (self.wg_lora_b @ self.wg_lora_a) * s
+        wu = self.wu_stack + (self.wu_lora_b @ self.wu_lora_a) * s
+        wd = self.wd_stack + (self.wd_lora_b @ self.wd_lora_a) * s
+        return wg, wu, wd
+
+    def _compute_shared(self, x: mx.array) -> mx.array:
+        sh = self.shared_expert(x)
+        if self.shared_expert_gate is not None:
+            sh = mx.sigmoid(self.shared_expert_gate(x.astype(mx.float32))).astype(sh.dtype) * sh
+        return sh
+
+    def _route_probs(self, logits: mx.array) -> tuple[mx.array, mx.array]:
+        if self.adaptive_k:
+            return adaptive_coord_probs(
+                logits,
+                coord_top_p=self.coord_top_p,
+                coord_min_k=self.coord_min_k,
+                coord_max_k=self.coord_max_k,
+            )
+        p_full = mx.softmax(logits.astype(mx.float32), axis=-1)
+        conf = mx.max(p_full, axis=-1)
+        if self.top_k < self.num_experts:
+            top_idx = mx.stop_gradient(mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k])
+            top_logits = mx.take_along_axis(logits, top_idx, axis=-1)
+            top_probs = mx.softmax(top_logits, axis=-1)
+            one_hot = mx.arange(self.num_experts, dtype=top_idx.dtype) == top_idx[..., None]
+            probs = mx.sum(top_probs[..., None] * one_hot.astype(mx.float32), axis=-2)
+        else:
+            probs = p_full
+        return probs, conf
+
+    def _eval_pillars(
+        self,
+        x_step: mx.array,
+        probs: mx.array,
+        wg_eff: mx.array,
+        wu_eff: mx.array,
+        wd_eff: mx.array,
+        link_mat: mx.array | None,
+    ) -> mx.array:
+        # Apply inter-pillar coupling via linear weight transformation w_linked = probs @ L
+        # (mathematically exact because pillar_scale is applied to each pillar output before L).
+        w_eff = (probs @ link_mat) if link_mat is not None else probs
+        x_w = x_step.astype(wg_eff.dtype)
+        y_step = mx.zeros_like(x_step, dtype=mx.float32)
+        for p in range(self.num_experts):
+            g = x_w @ wg_eff[p].T
+            u = x_w @ wu_eff[p].T
+            h = nn.silu(g) * u
+            y_p = (h @ wd_eff[p].T).astype(mx.float32) * self.pillar_scale[p]
+            y_step = y_step + y_p * w_eff[..., p : p + 1]
+        return y_step
+
+    def __call__(self, x: mx.array, first_token_mask: mx.array | None = None) -> mx.array:
+        orig_dtype = x.dtype
+        k_out: mx.array | None = None
+        if self.knowledge_first and self.shared_expert is not None:
+            k_out = self._compute_shared(x)
+
+        wg_eff, wu_eff, wd_eff = self.merged_pillar_weights()
+        if self.quant_bits == "4p1":
+            wg_eff = _ste_q4p1(wg_eff)
+            wu_eff = _ste_q4p1(wu_eff)
+            wd_eff = _ste_q4p1(wd_eff)
+        elif self.quant_bits == "16p1":
+            wg_eff = _ste_q16p1(wg_eff)
+            wu_eff = _ste_q16p1(wu_eff)
+            wd_eff = _ste_q16p1(wd_eff)
+
+        link_mat = build_pillar_link_matrix(self.pillar_link) if self.interlinked else None
+        fb_gain = mx.clip(self.loop_feedback[0], 0.0, 0.5) if self.interlinked else mx.array(0.0, dtype=mx.float32)
+
+        x_cur = x.astype(mx.float32)
+        y_routed = mx.zeros_like(x, dtype=mx.float32)
+        active_mask: mx.array | None = None
+
+        for r in range(self.max_loops):
+            route_in = (x_cur + k_out.astype(mx.float32)) if k_out is not None else x_cur
+            logits = self.gate(route_in)
+            probs, conf = self._route_probs(logits)
+            y_step = self._eval_pillars(x_cur, probs, wg_eff, wu_eff, wd_eff, link_mat)
+            step_gain = self.loop_scales[r] if self.interlinked else mx.array(1.0, dtype=mx.float32)
+            if r == 0:
+                y_routed = step_gain * y_step
+                active_mask = conf < self.loop_threshold
+            else:
+                assert active_mask is not None
+                y_routed = y_routed + mx.where(active_mask[..., None], step_gain * y_step, mx.array(0.0, dtype=mx.float32))
+                # Stop refining tokens that hit coordinator confidence OR state convergence tolerance
+                step_norm = mx.sqrt(mx.sum((step_gain * y_step) ** 2, axis=-1) + 1e-12)
+                tot_norm = mx.sqrt(mx.sum(y_routed ** 2, axis=-1) + 1e-12)
+                converged = (step_norm / tot_norm) < self.loop_tol
+                active_mask = active_mask & (conf < self.loop_threshold) & (~converged)
+
+            if r + 1 < self.max_loops:
+                x_cur = x.astype(mx.float32) + fb_gain * y_routed
+
+        if self.knowledge_first_token and k_out is not None and x.ndim == 3:
+            if first_token_mask is None:
+                first_token_mask = mx.arange(x.shape[1]) == 0
+            y_routed = mx.where(first_token_mask[:, None], 0, y_routed)
+
+        if k_out is not None:
+            y_routed = y_routed + k_out.astype(mx.float32)
+        elif self.shared_expert is not None:
+            y_routed = y_routed + self._compute_shared(x).astype(mx.float32)
+
+        return y_routed.astype(orig_dtype)
+
+
+def _clip_grads(grads: Any, max_norm: float = 1.0) -> Any:
+    flat = [g for _, g in tree_flatten(grads) if isinstance(g, mx.array)]
+    if not flat:
+        return grads
+    total_sq = sum(mx.sum(g.astype(mx.float32) * g.astype(mx.float32)) for g in flat)
+    norm = mx.sqrt(total_sq + 1e-12)
+    scale = mx.minimum(mx.array(1.0, dtype=mx.float32), mx.array(max_norm, dtype=mx.float32) / norm)
+    return tree_map(lambda g: (g * scale).astype(g.dtype) if isinstance(g, mx.array) else g, grads)
+
+
+def distill_single_layer_moe(
+    dm: _Differentiable4P1MoE,
+    x_in: mx.array,
+    y_teacher: mx.array,
+    *,
+    steps: int = 32,
+    lr: float = 1e-3,
+    train_pillars: bool = True,
+    prompt_starts: tuple[int, ...] = (0,),
+    x_teacher_in: mx.array | None = None,
+    closed_loop_weight: float = 0.75,
+) -> tuple[float, float]:
+    """Distill a single `_Differentiable4P1MoE` layer locally against teacher `(x_in, y_teacher)`.
+
+    When `x_teacher_in` is provided (closed-loop sequential distillation), optimizes a weighted blend
+    of student-input correction (`x_in` from already-compressed layers `0..i-1`) and clean teacher
+    anchor (`x_teacher_in`) against `y_teacher`.
+    """
+    dm.freeze()
+    dm.gate.unfreeze()
+    if dm.knowledge_first and dm.shared_expert_gate is not None:
+        dm.shared_expert_gate.unfreeze()
+    unfreeze_keys = ["pillar_scale"]
+    if dm.interlinked:
+        unfreeze_keys.extend(["pillar_link", "loop_scales", "loop_feedback"])
+    if train_pillars and dm.has_pillar_lora:
+        unfreeze_keys.extend(
+            ["wg_lora_a", "wg_lora_b", "wu_lora_a", "wu_lora_b", "wd_lora_a", "wd_lora_b"]
+        )
+    dm.unfreeze(keys=unfreeze_keys, recurse=False)
+    if dm.has_lora and dm.shared_expert is not None:
+        for proj in (dm.shared_expert.gate_proj, dm.shared_expert.up_proj, dm.shared_expert.down_proj):
+            proj.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
+
+    y_tgt = y_teacher.astype(mx.float32)
+    y_norm_sq = mx.sum(y_tgt * y_tgt) + 1e-8
+    starts = mx.array(prompt_starts, dtype=mx.int32)
+    first_mask = mx.zeros((x_in.shape[1],), dtype=mx.bool_)
+    first_mask[starts] = True
+    use_blend = x_teacher_in is not None and x_teacher_in.shape == x_in.shape
+    w_cl = float(np.clip(closed_loop_weight, 0.0, 1.0))
+
+    def _single_loss(mod: _Differentiable4P1MoE, x_b: mx.array) -> mx.array:
+        y_hat = mod(x_b, first_mask).astype(mx.float32)
+        diff = y_hat - y_tgt
+        rel_mse = mx.sum(diff * diff) / y_norm_sq
+        dot = mx.sum(y_hat * y_tgt, axis=-1)
+        denom = mx.sqrt(mx.sum(y_hat * y_hat, axis=-1) + 1e-6) * mx.sqrt(mx.sum(y_tgt * y_tgt, axis=-1) + 1e-6)
+        cos_loss = mx.mean(1.0 - dot / denom)
+        total = rel_mse + 0.25 * cos_loss
+        if mod.knowledge_first_token and mod.shared_expert is not None and prompt_starts:
+            k_only = y_hat[:, starts, :]
+            t_sub = y_tgt[:, starts, :]
+            k_diff = k_only - t_sub
+            k_rel = mx.sum(k_diff * k_diff) / (mx.sum(t_sub * t_sub) + 1e-8)
+            total = total + 0.15 * k_rel
+        return total
+
+    def _loss_fn(mod: _Differentiable4P1MoE, x_b: mx.array) -> mx.array:
+        loss_s = _single_loss(mod, x_b)
+        if use_blend and w_cl < 1.0:
+            assert x_teacher_in is not None
+            return w_cl * loss_s + (1.0 - w_cl) * _single_loss(mod, x_teacher_in)
+        return loss_s
+
+    init_val = _loss_fn(dm, x_in)
+    mx.eval(init_val)
+    init_loss = float(init_val.item())
+
+    lr_schedule = optim.cosine_decay(lr, max(steps, 1), end=lr * 0.1)
+    optimizer = optim.AdamW(learning_rate=lr_schedule, weight_decay=1e-2)
+    loss_and_grad = nn.value_and_grad(dm, _loss_fn)
+
+    for _ in range(steps):
+        loss, grads = loss_and_grad(dm, x_in)
+        grads = _clip_grads(grads, max_norm=1.0)
+        optimizer.update(dm, grads)
+        mx.eval(loss, dm.parameters(), optimizer.state)
+
+    final_val = _loss_fn(dm, x_in)
+    mx.eval(final_val)
+    return init_loss, float(final_val.item())
+
+
+class _MLPInputOnlyCapture:
+    """Zero-compute MLP hook capturing exact student activations entering `layer.mlp`."""
+
+    def __init__(self, x_buf: list[np.ndarray], max_per_prompt: int):
+        self._x_buf = x_buf
+        self._max_per_prompt = max_per_prompt
+
+    def __call__(self, x: mx.array) -> mx.array:
+        D = x.shape[-1]
+        x_flat = x.reshape(-1, D)
+        n = x_flat.shape[0]
+        if self._max_per_prompt > 0 and n > self._max_per_prompt:
+            positions = mx.array(np.linspace(0, n - 1, self._max_per_prompt, dtype=np.int32))
+            x_flat = x_flat[positions]
+        x_f16 = x_flat.astype(mx.float16)
+        mx.eval(x_f16)
+        self._x_buf.append(np.asarray(x_f16))
+        return mx.zeros_like(x)
+
+
+def _capture_student_layer_entry(
+    model: nn.Module,
+    container: Any,
+    samples: tuple[tuple[int, ...], ...],
+) -> tuple[list[mx.array], list[list[tuple[tuple, dict]]]]:
+    """Capture initial hidden states entering layer 0 and exact per-layer `(args, kwargs)` for every prompt."""
+    orig_layers = list(container.layers)
+    n_layers = len(orig_layers)
+    student_h: list[mx.array] = []
+    call_meta: list[list[tuple[tuple, dict]]] = []
+
+    for token_ids in samples:
+        per_layer_args: list[tuple[tuple, dict]] = [((), {}) for _ in range(n_layers)]
+        h0_holder: list[mx.array] = []
+
+        class _PassthroughLayer(nn.Module):
+            def __init__(self, idx: int):
+                super().__init__()
+                self._idx = idx
+
+            def __call__(self, h: mx.array, *args, **kwargs) -> mx.array:
+                if self._idx == 0:
+                    h0_holder.append(h)
+                per_layer_args[self._idx] = (args, kwargs)
+                return h
+
+        container.layers = [_PassthroughLayer(j) for j in range(n_layers)]
+        try:
+            inp = mx.array([list(token_ids)], dtype=mx.int32)
+            _ = model(inp)
+            if h0_holder:
+                mx.eval(h0_holder[0])
+        finally:
+            container.layers = orig_layers
+
+        if h0_holder:
+            student_h.append(h0_holder[0])
+            call_meta.append(per_layer_args)
+    return student_h, call_meta
+
+
+_SAFETENSORS_DTYPE_TO_MX = {
+    "BF16": mx.bfloat16,
+    "F16": mx.float16,
+    "F32": mx.float32,
+    "I32": mx.int32,
+    "U32": mx.uint32,
+    "I64": mx.int64,
+    "U64": mx.uint64,
+    "I16": mx.int16,
+    "U16": mx.uint16,
+    "I8": mx.int8,
+    "U8": mx.uint8,
+    "BOOL": mx.bool_,
+}
+
+
+def _patch_safetensors_streaming(
+    src_path: Path,
+    dst_path: Path,
+    updates: dict[str, mx.array],
+    chunk_bytes: int = 64 * 1024 * 1024,
+) -> None:
+    """Patch a safetensors file in-place using <=64 MB RAM (never loads 40+ GB BF16 PLE tables into RAM)."""
+    if not updates:
+        if src_path.resolve() != dst_path.resolve():
+            shutil.copy2(src_path, dst_path)
+        return
+
+    with open(src_path, "rb") as f_src:
+        hdr_len = struct.unpack("<Q", f_src.read(8))[0]
+        src_hdr = json.loads(f_src.read(hdr_len).decode("utf-8"))
+    src_data_start = 8 + hdr_len
+
+    typed_updates: dict[str, mx.array] = {}
+    drop_keys: set[str] = set()
+    for k, v in updates.items():
+        if k.endswith((".mlp.pillar_link", ".mlp.loop_scales", ".mlp.loop_feedback")):
+            typed_updates[k] = v.astype(mx.float32)
+        elif k in src_hdr:
+            stem = k.removesuffix(".weight")
+            if k.endswith(".weight") and f"{stem}.scales" in src_hdr:
+                typed_updates[k] = v.astype(mx.bfloat16)
+                drop_keys.add(f"{stem}.scales")
+                drop_keys.add(f"{stem}.biases")
+            else:
+                target_dt = _SAFETENSORS_DTYPE_TO_MX.get(str(src_hdr[k].get("dtype", "")), v.dtype)
+                typed_updates[k] = v.astype(target_dt)
+        else:
+            typed_updates[k] = v
+
+    mx.eval(*typed_updates.values())
+    # Must end with .safetensors so mx.save_safetensors does not append an extra suffix!
+    upd_tmp = dst_path.with_name(dst_path.stem + ".upd.tmp.safetensors")
+    out_tmp = dst_path.with_name(dst_path.stem + ".patch.tmp.safetensors")
+    try:
+        mx.save_safetensors(str(upd_tmp), typed_updates)
+        with open(upd_tmp, "rb") as f_upd:
+            upd_hdr_len = struct.unpack("<Q", f_upd.read(8))[0]
+            upd_hdr = json.loads(f_upd.read(upd_hdr_len).decode("utf-8"))
+        upd_data_start = 8 + upd_hdr_len
+
+        out_hdr: dict[str, Any] = {}
+        if "__metadata__" in src_hdr:
+            out_hdr["__metadata__"] = src_hdr["__metadata__"]
+
+        copy_plan: list[tuple[str, int, int]] = []  # ("src" | "upd", abs_start, nbytes)
+        cursor = 0
+        for k, meta in src_hdr.items():
+            if k == "__metadata__" or k in drop_keys or k in upd_hdr:
+                continue
+            s0, s1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+            nb = s1 - s0
+            out_hdr[k] = {"dtype": meta["dtype"], "shape": meta["shape"], "data_offsets": [cursor, cursor + nb]}
+            copy_plan.append(("src", src_data_start + s0, nb))
+            cursor += nb
+        for k, meta in upd_hdr.items():
+            if k == "__metadata__":
+                continue
+            s0, s1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+            nb = s1 - s0
+            out_hdr[k] = {"dtype": meta["dtype"], "shape": meta["shape"], "data_offsets": [cursor, cursor + nb]}
+            copy_plan.append(("upd", upd_data_start + s0, nb))
+            cursor += nb
+
+        hdr_bytes = json.dumps(out_hdr, separators=(",", ":")).encode("utf-8")
+        with open(src_path, "rb") as f_src, open(upd_tmp, "rb") as f_upd, open(out_tmp, "wb") as f_out:
+            f_out.write(struct.pack("<Q", len(hdr_bytes)))
+            f_out.write(hdr_bytes)
+            for origin, abs_off, nb in copy_plan:
+                f_in = f_src if origin == "src" else f_upd
+                f_in.seek(abs_off)
+                rem = nb
+                while rem > 0:
+                    buf = f_in.read(min(chunk_bytes, rem))
+                    if not buf:
+                        raise EOFError(f"Unexpected EOF while streaming safetensors from {origin}")
+                    f_out.write(buf)
+                    rem -= len(buf)
+            f_out.flush()
+            os.fsync(f_out.fileno())
+        os.replace(str(out_tmp), str(dst_path))
+    finally:
+        for tmp in (upd_tmp, out_tmp):
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+
+def calibrate_4plus1_routers_kl(
+    out_dir: Path,
+    layer_io: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    bits: str = "4p1",
+    steps: int = 32,
+    lr: float = 2e-3,
+    temperature: float = 2.0,
+    lora_rank: int = 16,
+    shared_lora_rank: int | None = None,
+    max_um_gb: float = 8.0,
+    prompt_starts: tuple[int, ...] = (0,),
+    closed_loop: bool = True,
+    closed_loop_weight: float = 0.75,
+    calibration_samples: tuple[tuple[int, ...], ...] = (),
+    max_per_prompt: int = 0,
+    max_layer_io_tokens: int = 0,
+) -> tuple[float, float]:
+    """Sequential closed-loop (or open-loop) differentiable distillation for 1+4 / 4+1 checkpoints.
+
+    When `closed_loop=True` and `calibration_samples` are provided, propagates the actual student
+    hidden states sequentially through layers `0..N-1` (using post-quantization 4+1 STE weights on
+    distilled layers and full 256-expert weights on escaped layers) so each downstream layer corrects
+    upstream compression drift rather than compounding open-loop error.
+    """
+    del temperature  # kept for signature compatibility
+    if not layer_io or steps <= 0:
+        return 0.0, 0.0
+
+    from .moe_runtime import configure_dynamic_slab, load_nplus1_model
+
+    _model, _tok, store, moes, _ = load_nplus1_model(
+        out_dir,
+        mode=bits,
+        top_p=1.0,
+        min_k=1,
+        entropy_pruning=False,
+        warmth_boost=0.0,
+        zero_sync=False,
+    )
+    try:
+        configure_dynamic_slab(moes, store, max_um_gb=max_um_gb, model=_model)
+        cfg_json = json.loads((out_dir / "config.json").read_text())
+        tc = cfg_json.get("text_config", cfg_json)
+        d_model = int(tc["hidden_size"])
+        d_ff = int(tc["moe_intermediate_size"])
+        num_pillars = int(tc["num_experts"])
+        esc_set = {int(x) for x in (cfg_json.get("nplus1_escape_layers") or {}).get("layers", [])}
+        kf_cfg = cfg_json.get("nplus1_knowledge_first") or {}
+        kf_enabled = bool(kf_cfg.get("enabled", True))
+        kf_first_token = bool(kf_cfg.get("first_token_only", False))
+        kf_adaptive_k = bool(kf_cfg.get("adaptive_k", False))
+        kf_coord_top_p = float(kf_cfg.get("coord_top_p", 0.85))
+        kf_coord_min_k = int(kf_cfg.get("coord_min_k", 1))
+        kf_coord_max_k = int(kf_cfg.get("coord_max_k", num_pillars))
+        kf_interlinked = bool(kf_cfg.get("interlinked", False))
+        kf_max_loops = int(kf_cfg.get("max_loops", 1))
+        kf_loop_threshold = float(kf_cfg.get("loop_threshold", 0.75))
+        kf_loop_tol = float(kf_cfg.get("loop_tol", 0.05))
+        comp_moes = [(pos, m) for pos, m in enumerate(moes) if m.layer_idx not in esc_set]
+        n_comp_layers = len(comp_moes)
+
+        container = _model.model if (hasattr(_model, "model") and hasattr(_model.model, "layers")) else _model
+        use_closed_loop = bool(closed_loop and calibration_samples and n_comp_layers > 0)
+        student_h: list[mx.array] = []
+        call_meta: list[list[tuple[tuple, dict]]] = []
+        if use_closed_loop:
+            student_h, call_meta = _capture_student_layer_entry(_model, container, calibration_samples)
+            if not student_h:
+                use_closed_loop = False
+
+        encoder = EncoderRegistry.get(bits)
+        out_layout, pack_path, out_header = encoder.build_layout_and_header(
+            n_comp_layers * num_pillars, d_model, d_ff, out_dir
+        )
+        staging_pack = pack_path.with_suffix(".distill.tmp")
+        fd_out = os.open(str(staging_pack), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+
+        dense_updates: dict[str, mx.array] = {}
+        prefix = inspect_shared_experts(out_dir)["layer_prefix"]
+        init_losses: list[float] = []
+        final_losses: list[float] = []
+        comp_by_layer = {m.layer_idx: (comp_idx, pos, m) for comp_idx, (pos, m) in enumerate(comp_moes)}
+        last_comp_layer_idx = max(comp_by_layer.keys(), default=-1)
+        has_seen_compressed = False
+
+        try:
+            os.pwrite(fd_out, out_header, 0)
+            n_all_layers = len(container.layers) if use_closed_loop else 0
+            iter_layer_ids = list(range(n_all_layers)) if use_closed_loop else [m.layer_idx for _, m in comp_moes]
+
+            for layer_idx in iter_layer_ids:
+                entry = comp_by_layer.get(layer_idx)
+                if entry is None:
+                    # Escaped or dense layer: propagate student_h cleanly when downstream compressed layers exist
+                    if use_closed_loop and layer_idx < last_comp_layer_idx:
+                        raw_lyr = getattr(container.layers[layer_idx], "inner", container.layers[layer_idx])
+                        for s_idx in range(len(student_h)):
+                            a, kw = call_meta[s_idx][layer_idx]
+                            student_h[s_idx] = raw_lyr(student_h[s_idx], *a, **kw)
+                            mx.eval(student_h[s_idx])
+                        mx.clear_cache()
+                    continue
+
+                comp_idx, pos, m = entry
+                slot_base = getattr(m, "slot_base", comp_idx * m.num_experts)
+                layer_pillars = [
+                    dequantize_expert_slot(store, slot_base + p)
+                    for p in range(m.num_experts)
+                ]
+                wg_s = mx.array(np.stack([t[0] for t in layer_pillars], axis=0), dtype=mx.float32)
+                wu_s = mx.array(np.stack([t[1] for t in layer_pillars], axis=0), dtype=mx.float32)
+                wd_s = mx.array(np.stack([t[2] for t in layer_pillars], axis=0), dtype=mx.float32)
+                dm = _Differentiable4P1MoE(
+                    m,
+                    wg_s,
+                    wu_s,
+                    wd_s,
+                    lora_rank=lora_rank,
+                    shared_lora_rank=shared_lora_rank,
+                    knowledge_first=kf_enabled,
+                    knowledge_first_token=kf_first_token,
+                    quant_bits=bits,
+                    adaptive_k=kf_adaptive_k,
+                    coord_top_p=kf_coord_top_p,
+                    coord_min_k=kf_coord_min_k,
+                    coord_max_k=kf_coord_max_k,
+                    interlinked=kf_interlinked,
+                    max_loops=kf_max_loops,
+                    loop_threshold=kf_loop_threshold,
+                    loop_tol=kf_loop_tol,
+                )
+
+                if pos < len(layer_io) and layer_io[pos][0].size > 0:
+                    x_np, y_np = layer_io[pos]
+                    x_teacher_arr = mx.array(x_np, dtype=mx.float32)[None, :, :]
+                    y_arr = mx.array(y_np, dtype=mx.float32)[None, :, :]
+
+                    x_train_arr = x_teacher_arr
+                    x_anchor_arr: mx.array | None = None
+                    if use_closed_loop and has_seen_compressed:
+                        raw_lyr = getattr(container.layers[layer_idx], "inner", container.layers[layer_idx])
+                        orig_mlp = raw_lyr.mlp
+                        x_stud_buf: list[np.ndarray] = []
+                        raw_lyr.mlp = _MLPInputOnlyCapture(x_stud_buf, max_per_prompt=max_per_prompt)
+                        try:
+                            for s_idx in range(len(student_h)):
+                                a, kw = call_meta[s_idx][layer_idx]
+                                _ = raw_lyr(student_h[s_idx], *a, **kw)
+                        finally:
+                            raw_lyr.mlp = orig_mlp
+                        if x_stud_buf:
+                            cap = max_layer_io_tokens if max_layer_io_tokens > 0 else len(x_np)
+                            x_stud_np = np.concatenate(x_stud_buf, axis=0)[:cap]
+                            if x_stud_np.shape == x_np.shape:
+                                x_train_arr = mx.array(x_stud_np, dtype=mx.float32)[None, :, :]
+                                x_anchor_arr = x_teacher_arr
+
+                    l_init, l_final = distill_single_layer_moe(
+                        dm,
+                        x_train_arr,
+                        y_arr,
+                        steps=steps,
+                        lr=lr,
+                        prompt_starts=prompt_starts,
+                        x_teacher_in=x_anchor_arr,
+                        closed_loop_weight=closed_loop_weight,
+                    )
+                    init_losses.append(l_init)
+                    final_losses.append(l_final)
+
+                # Advance closed-loop student hidden states through the just-distilled 4+1 STE layer
+                if use_closed_loop and layer_idx < last_comp_layer_idx:
+                    raw_lyr = getattr(container.layers[layer_idx], "inner", container.layers[layer_idx])
+                    orig_mlp = raw_lyr.mlp
+                    raw_lyr.mlp = dm
+                    try:
+                        for s_idx in range(len(student_h)):
+                            a, kw = call_meta[s_idx][layer_idx]
+                            student_h[s_idx] = raw_lyr(student_h[s_idx], *a, **kw)
+                            mx.eval(student_h[s_idx])
+                    finally:
+                        raw_lyr.mlp = orig_mlp
+                has_seen_compressed = True
+
+                wg_m, wu_m, wd_m = dm.merged_pillar_weights()
+                mx.eval(wg_m, wu_m, wd_m, dm.pillar_scale)
+                wg_trained = np.asarray(wg_m.astype(mx.float32))
+                wu_trained = np.asarray(wu_m.astype(mx.float32))
+                wd_trained = np.asarray(wd_m.astype(mx.float32))
+                scales_np = np.asarray(dm.pillar_scale.astype(mx.float32))
+                for p in range(num_pillars):
+                    wd_scaled = (wd_trained[p] * float(scales_np[p])).astype(np.float32)
+                    pkt = encoder.encode_packet(out_layout, wg_trained[p], wu_trained[p], wd_scaled)
+                    out_slot = comp_idx * num_pillars + p
+                    os.pwrite(fd_out, pkt, len(out_header) + out_slot * out_layout.aligned_bytes)
+
+                dense_updates[f"{prefix}{dm.layer_idx}.mlp.gate.weight"] = dm.gate.weight
+                if getattr(dm.gate, "bias", None) is not None:
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.gate.bias"] = dm.gate.bias
+                if dm.knowledge_first and dm.shared_expert_gate is not None:
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.shared_expert_gate.weight"] = (
+                        dm.shared_expert_gate.weight
+                    )
+                    if getattr(dm.shared_expert_gate, "bias", None) is not None:
+                        dense_updates[f"{prefix}{dm.layer_idx}.mlp.shared_expert_gate.bias"] = (
+                            dm.shared_expert_gate.bias
+                        )
+                if dm.interlinked:
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.pillar_link"] = dm.pillar_link.astype(mx.float32)
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.loop_scales"] = dm.loop_scales.astype(mx.float32)
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.loop_feedback"] = dm.loop_feedback.astype(mx.float32)
+                if dm.has_lora and dm.shared_expert is not None:
+                    for pname in ("gate_proj", "up_proj", "down_proj"):
+                        dense_updates[f"{prefix}{dm.layer_idx}.mlp.shared_expert.{pname}.weight"] = (
+                            getattr(dm.shared_expert, pname).merged_weight()
+                        )
+                del dm, wg_s, wu_s, wd_s, wg_trained, wu_trained, wd_trained
+                mx.clear_cache()
+            os.fsync(fd_out)
+        finally:
+            os.close(fd_out)
+
+        store.close()
+        os.replace(str(staging_pack), str(pack_path))
+
+        # Free live student model, MoE slabs, and captured states BEFORE patching dense_weights!
+        del _model, moes, comp_moes, container, student_h, call_meta
+        gc.collect()
+        mx.clear_cache()
+
+        dense_path = out_dir / "dense_weights.safetensors"
+        _patch_safetensors_streaming(dense_path, dense_path, dense_updates)
+
+        mean_init = float(np.mean(init_losses)) if init_losses else 0.0
+        mean_final = float(np.mean(final_losses)) if final_losses else 0.0
+        return round(mean_init, 6), round(mean_final, 6)
+    finally:
+        store.close()
+        mx.clear_cache()
+
+
+# ---------------------------------------------------------------------------
+# End-to-End 256 -> 4 + 1 Orchestrator
+# ---------------------------------------------------------------------------
+
+def _link_or_copy_sidecars(src_dir: Path, out_dir: Path, *, copy_ple: bool = False) -> None:
+    for fname in _COPY_SIDECAR_FILES:
+        src = src_dir / fname
+        dst = out_dir / fname
+        if src.exists() and not dst.exists():
+            shutil.copy2(src, dst)
+
+    for fname in _PLE_SIDECAR_FILES:
+        src = src_dir / fname
+        dst = out_dir / fname
+        if src.exists() and not dst.exists():
+            if copy_ple:
+                shutil.copy2(src, dst)
+            else:
+                os.symlink(src.resolve(), dst)
+
+
+class FourPlusOneCompressor:
+    """End-to-end 256 -> 4 + 1 MoE compressor producing a drop-in `nplus1-moe` checkpoint."""
+
+    def __init__(
+        self,
+        pillar1_builder: KnowledgePillarBuilder | None = None,
+        clusterer: ExpertClusterer | None = None,
+        merger: ClusterMerger | None = None,
+    ):
+        self.pillar1_builder = pillar1_builder or KnowledgePillarBuilder()
+        self.clusterer = clusterer or CoActivationClusterer()
+        self.merger = merger or FrequencyWeightedMerger()
+
+    def compress(
+        self,
+        model_dir: str | Path,
+        out_dir: str | Path,
+        cfg: PillarCompressionConfig | None = None,
+        *,
+        pillar1_dir: str | Path | None = None,
+        pillar1_cfg: KnowledgePillarConfig | None = None,
+        routing_profile: RoutingProfile | None = None,
+    ) -> PillarCompressionResult:
+        cfg = cfg or PillarCompressionConfig()
+        src_path = Path(model_dir)
+        dst_path = Path(out_dir)
+        dst_path.mkdir(parents=True, exist_ok=True)
+        t0 = time.perf_counter()
+
+        raw_cfg = json.loads((src_path / "config.json").read_text())
+        tc = raw_cfg.get("text_config", raw_cfg)
+        info = inspect_shared_experts(src_path)
+        num_layers = int(tc["num_hidden_layers"])
+        num_experts = int(tc["num_experts"])
+        d_model = int(tc["hidden_size"])
+        d_ff_in = int(tc["moe_intermediate_size"])
+        d_ff_out = cfg.pillar_intermediate_size or d_ff_in
+        prefix = info["layer_prefix"]
+
+        if d_ff_out % 32 != 0:
+            raise ValueError(f"pillar_intermediate_size ({d_ff_out}) must be divisible by 32")
+
+        n_target_layers = min(num_layers, cfg.max_layers) if cfg.max_layers > 0 else num_layers
+
+        # Step 1: Form or Reuse the +1 Knowledge Pillar (Always Active)
+        pillar1_weights: dict[str, mx.array]
+        pillar1_strategy: str
+        if pillar1_dir is not None and (Path(pillar1_dir) / "knowledge_pillar_weights.safetensors").exists():
+            p1_path = Path(pillar1_dir)
+            pillar1_weights = mx.load(str(p1_path / "knowledge_pillar_weights.safetensors"))
+            manifest_file = p1_path / "knowledge_pillar_manifest.json"
+            pillar1_strategy = (
+                json.loads(manifest_file.read_text()).get("strategy", "precomputed_pillar1")
+                if manifest_file.exists()
+                else "precomputed_pillar1"
+            )
+        else:
+            p1_out = dst_path / "_pillar1_staging"
+            p1_res = self.pillar1_builder.build(
+                src_path,
+                p1_out,
+                pillar1_cfg or KnowledgePillarConfig(mode="auto", max_layers=cfg.max_layers),
+                calibration_scores=(routing_profile.total_mass if routing_profile is not None else None),
+            )
+            pillar1_weights = mx.load(p1_res.weights_path)
+            pillar1_strategy = p1_res.strategy
+            shutil.rmtree(p1_out, ignore_errors=True)
+
+        # Step 2: Collect Routing / Co-Activation Profiles (+ per-layer teacher I/O if distilling)
+        if cfg.calibrate_kl_steps > 0 and routing_profile is None and not cfg.use_calibration:
+            raise ValueError(
+                "calibrate_kl_steps > 0 requires use_calibration=True (or a routing_profile with layer_io) "
+                "so teacher activations can be captured for 1+4 / 4+1 distillation."
+            )
+        if routing_profile is None and cfg.use_calibration:
+            routing_profile = collect_routing_profiles(
+                src_path,
+                cfg,
+                capture_layer_io=cfg.calibrate_kl_steps > 0,
+            )
+
+        dense_weights = mx.load(str(src_path / "dense_weights.safetensors"))
+        for k, v in pillar1_weights.items():
+            dense_weights[k] = v
+
+        # Step 3 & Step 4a: Cluster -> Merge -> Pack 4 Pillars + Collapse Routers (preserving escaped layers losslessly)
+        moe_layer_ids = [
+            layer_idx
+            for layer_idx in range(n_target_layers)
+            if f"{prefix}{layer_idx}.mlp.gate.weight" in dense_weights
+        ]
+        moe_layer_set = set(moe_layer_ids)
+        escaped_resolved: set[int] = set()
+        for idx in cfg.escape_layers:
+            if idx < 0:
+                pos = idx + len(moe_layer_ids)
+                if 0 <= pos < len(moe_layer_ids):
+                    escaped_resolved.add(moe_layer_ids[pos])
+            elif idx in moe_layer_set:
+                escaped_resolved.add(idx)
+        escaped_layers_sorted = sorted(escaped_resolved)
+        escaped_set = set(escaped_layers_sorted)
+
+        q_cfg = raw_cfg.get("quantization", tc.get("quantization", {"bits": 4, "group_size": 64}))
+        src_bits, src_store = open_expert_store(src_path, bits=cfg.source_bits)
+        encoder = EncoderRegistry.get(cfg.output_bits)
+        n_comp_layers = len(moe_layer_ids) - len(escaped_set)
+        total_out_slots = max(n_comp_layers, 0) * cfg.num_pillars
+        out_layout, pack_path, out_header = encoder.build_layout_and_header(
+            total_out_slots, d_model, d_ff_out, dst_path
+        )
+
+        esc_pack_path: Path | None = None
+        esc_layout = None
+        esc_header = b""
+        fd_esc: int | None = None
+        if escaped_layers_sorted:
+            esc_layout, esc_default_path, esc_header = encoder.build_layout_and_header(
+                len(escaped_layers_sorted) * num_experts, d_model, d_ff_in, dst_path
+            )
+            esc_pack_path = dst_path / f"experts_escaped_{esc_default_path.name.removeprefix('experts_')}"
+            fd_esc = os.open(str(esc_pack_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+
+        fd_out = os.open(str(pack_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+        layer_summaries: list[LayerCompressionSummary] = []
+        comp_pos = 0
+        esc_pos = 0
+        src_fd = getattr(src_store, "fd", getattr(src_store, "_fd", -1))
+        can_raw_copy_esc = (
+            esc_layout is not None
+            and src_bits == cfg.output_bits
+            and getattr(src_store.layout, "aligned_bytes", -1) == esc_layout.aligned_bytes
+            and isinstance(src_fd, int)
+            and src_fd >= 0
+        )
+        try:
+            os.pwrite(fd_out, out_header, 0)
+            if fd_esc is not None:
+                os.pwrite(fd_esc, esc_header, 0)
+            for src_moe_pos, layer_idx in enumerate(moe_layer_ids):
+                gate_key = f"{prefix}{layer_idx}.mlp.gate.weight"
+
+                # Escaped layer: preserve original N experts & (N, D) router gate losslessly!
+                if layer_idx in escaped_set and fd_esc is not None and esc_layout is not None:
+                    src_hdr_len = len(esc_header)
+                    for eid in range(num_experts):
+                        src_slot = src_moe_pos * num_experts + eid
+                        esc_slot = esc_pos * num_experts + eid
+                        if can_raw_copy_esc:
+                            raw_pkt = os.pread(
+                                src_fd,
+                                esc_layout.aligned_bytes,
+                                src_hdr_len + src_slot * esc_layout.aligned_bytes,
+                            )
+                            os.pwrite(fd_esc, raw_pkt, len(esc_header) + esc_slot * esc_layout.aligned_bytes)
+                        else:
+                            wg_e, wu_e, wd_e = dequantize_expert_slot(src_store, src_slot)
+                            pkt_e = encoder.encode_packet(esc_layout, wg_e, wu_e, wd_e)
+                            os.pwrite(fd_esc, pkt_e, len(esc_header) + esc_slot * esc_layout.aligned_bytes)
+                    esc_pos += 1
+                    continue
+
+                gate_stem = gate_key.removesuffix(".weight")
+                orig_gate_mx = dense_weights[gate_key]
+                gate_was_quantized = f"{gate_stem}.scales" in dense_weights
+                if gate_was_quantized:
+                    gate_q = q_cfg.get(gate_stem) if isinstance(q_cfg, dict) else None
+                    g_bits = int(gate_q.get("bits", 8)) if isinstance(gate_q, dict) else 8
+                    g_gs = int(gate_q.get("group_size", 64)) if isinstance(gate_q, dict) else 64
+                    orig_gate_fp = mx.dequantize(
+                        orig_gate_mx,
+                        dense_weights[f"{gate_stem}.scales"],
+                        dense_weights.get(f"{gate_stem}.biases"),
+                        group_size=g_gs,
+                        bits=g_bits,
+                    ).astype(mx.float32)
+                    orig_gate_np = np.asarray(orig_gate_fp)
+                else:
+                    orig_gate_np = np.asarray(orig_gate_mx.astype(mx.float32))
+
+                dom_m = (
+                    routing_profile.domain_mass[src_moe_pos]
+                    if routing_profile is not None and src_moe_pos < routing_profile.domain_mass.shape[0]
+                    else None
+                )
+                tot_m = (
+                    routing_profile.total_mass[src_moe_pos]
+                    if routing_profile is not None and src_moe_pos < routing_profile.total_mass.shape[0]
+                    else None
+                )
+                coact_m = (
+                    routing_profile.coact_counts[src_moe_pos]
+                    if routing_profile is not None and src_moe_pos < routing_profile.coact_counts.shape[0]
+                    else None
+                )
+
+                cluster_ids = self.clusterer.cluster_layer(
+                    dom_m,
+                    coact_m,
+                    orig_gate_np,
+                    num_pillars=cfg.num_pillars,
+                    seed=cfg.seed + layer_idx,
+                )
+
+                p1_g = p1_u = p1_d = None
+                if cfg.subtract_synthesized_pillar and pillar1_strategy != "keep_shared_expert":
+                    gk = f"{prefix}{layer_idx}.mlp.shared_expert.gate_proj.weight"
+                    uk = f"{prefix}{layer_idx}.mlp.shared_expert.up_proj.weight"
+                    dk = f"{prefix}{layer_idx}.mlp.shared_expert.down_proj.weight"
+                    if gk in pillar1_weights and uk in pillar1_weights and dk in pillar1_weights:
+                        p1_g = np.asarray(pillar1_weights[gk].astype(mx.float32))
+                        p1_u = np.asarray(pillar1_weights[uk].astype(mx.float32))
+                        p1_d = np.asarray(pillar1_weights[dk].astype(mx.float32))
+
+                cluster_sizes: list[int] = []
+                cluster_mass_fracs: list[float] = []
+                layer_total_mass = float(tot_m.sum()) if (tot_m is not None and float(tot_m.sum()) > 0.0) else 0.0
+                k_sub_out = max(1, d_ff_out // d_ff_in)
+
+                for p in range(cfg.num_pillars):
+                    member_eids = np.where(cluster_ids == p)[0]
+                    cluster_sizes.append(int(len(member_eids)))
+                    if tot_m is not None and layer_total_mass > 0.0:
+                        c_weights = tot_m[member_eids]
+                        cluster_mass_fracs.append(round(float(c_weights.sum() / layer_total_mass), 4))
+                    else:
+                        c_weights = np.ones((len(member_eids),), dtype=np.float64)
+                        cluster_mass_fracs.append(round(len(member_eids) / max(num_experts, 1), 4))
+
+                    # Only dequantize the experts that will actually be merged (huge speedup when merge_top_m > 0!)
+                    max_load = cfg.merge_top_m * k_sub_out if cfg.merge_top_m > 0 else 0
+                    if max_load > 0 and len(member_eids) > max_load:
+                        keep_order = np.argsort(-c_weights)[:max_load]
+                        load_eids = member_eids[keep_order]
+                        load_weights = c_weights[keep_order]
+                    else:
+                        load_eids = member_eids
+                        load_weights = c_weights
+
+                    loaded_experts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+                    for eid in load_eids:
+                        wg, wu, wd = dequantize_expert_slot(src_store, src_moe_pos * num_experts + int(eid))
+                        if p1_g is not None and p1_u is not None and p1_d is not None:
+                            wg = subtract_pillar_subspace(wg, p1_g)
+                            wu = subtract_pillar_subspace(wu, p1_u)
+                            wd = subtract_pillar_subspace(wd, p1_d)
+                        loaded_experts.append((wg, wu, wd))
+
+                    wg_m, wu_m, wd_m = self.merger.merge_cluster(
+                        loaded_experts,
+                        load_weights,
+                        target_d_ff=d_ff_out,
+                        align_neurons=cfg.align_neurons,
+                        merge_top_m=cfg.merge_top_m,
+                        preserve_norm=cfg.preserve_norm,
+                    )
+                    pkt = encoder.encode_packet(out_layout, wg_m, wu_m, wd_m)
+                    out_slot = comp_pos * cfg.num_pillars + p
+                    os.pwrite(fd_out, pkt, len(out_header) + out_slot * out_layout.aligned_bytes)
+
+                new_gate_np = collapse_router_gate(
+                    orig_gate_np,
+                    cluster_ids,
+                    expert_weights=tot_m,
+                    num_pillars=cfg.num_pillars,
+                )
+                if gate_was_quantized:
+                    dense_weights[gate_key] = mx.array(new_gate_np).astype(mx.bfloat16)
+                    dense_weights.pop(f"{gate_stem}.scales", None)
+                    dense_weights.pop(f"{gate_stem}.biases", None)
+                else:
+                    dense_weights[gate_key] = mx.array(new_gate_np).astype(orig_gate_mx.dtype)
+                if cfg.interlinked:
+                    eff_loops = max(1, int(cfg.max_loops))
+                    dense_weights[f"{prefix}{layer_idx}.mlp.pillar_link"] = mx.zeros(
+                        (cfg.num_pillars, cfg.num_pillars), dtype=mx.float32
+                    )
+                    dense_weights[f"{prefix}{layer_idx}.mlp.loop_scales"] = mx.array(
+                        [1.0] + [0.25 / (2 ** (r - 1)) for r in range(1, eff_loops)], dtype=mx.float32
+                    )
+                    dense_weights[f"{prefix}{layer_idx}.mlp.loop_feedback"] = mx.array([0.25], dtype=mx.float32)
+                comp_pos += 1
+
+                layer_summaries.append(
+                    LayerCompressionSummary(
+                        layer_idx=layer_idx,
+                        cluster_sizes=cluster_sizes,
+                        cluster_mass_fractions=cluster_mass_fracs,
+                        d_ff_in=d_ff_in,
+                        d_ff_out=d_ff_out,
+                    )
+                )
+
+            os.fsync(fd_out)
+            if fd_esc is not None:
+                os.fsync(fd_esc)
+        finally:
+            os.close(fd_out)
+            if fd_esc is not None:
+                os.close(fd_esc)
+            src_store.close()
+
+        new_cfg = json.loads(json.dumps(raw_cfg))
+        new_tc = new_cfg.get("text_config", new_cfg)
+        new_tc["num_experts"] = int(cfg.num_pillars)
+        new_tc["num_experts_per_tok"] = min(int(cfg.top_k), int(cfg.num_pillars))
+        new_tc["moe_intermediate_size"] = int(d_ff_out)
+        if "shared_expert_intermediate_size" not in new_tc or new_tc["shared_expert_intermediate_size"] is None:
+            new_tc["shared_expert_intermediate_size"] = int(d_ff_in)
+        if cfg.max_layers > 0:
+            new_tc["num_hidden_layers"] = int(n_target_layers)
+            if isinstance(new_tc.get("layer_types"), list):
+                new_tc["layer_types"] = new_tc["layer_types"][: int(n_target_layers)]
+            if isinstance(new_tc.get("ple_layer_ids"), list):
+                new_tc["ple_layer_ids"] = [
+                    lid for lid in new_tc["ple_layer_ids"] if int(lid) <= int(n_target_layers)
+                ]
+        if escaped_layers_sorted and esc_pack_path is not None:
+            new_cfg["nplus1_escape_layers"] = {
+                "layers": escaped_layers_sorted,
+                "num_experts": int(num_experts),
+                "top_k": int(tc.get("num_experts_per_tok", 8)),
+                "moe_intermediate_size": int(d_ff_in),
+                "packfile": esc_pack_path.name,
+            }
+        kf_active = bool(cfg.knowledge_first or cfg.knowledge_first_token)
+        eff_max_loops = max(1, int(cfg.max_loops)) if cfg.interlinked else 1
+        new_cfg["nplus1_knowledge_first"] = {
+            "enabled": kf_active,
+            "first_token_only": bool(cfg.knowledge_first_token),
+            "adaptive_k": bool(cfg.adaptive_k),
+            "coord_top_p": float(cfg.coord_top_p),
+            "coord_min_k": max(1, min(int(cfg.coord_min_k), int(cfg.num_pillars))),
+            "coord_max_k": max(1, min(int(cfg.coord_max_k), int(cfg.num_pillars))),
+            "interlinked": bool(cfg.interlinked),
+            "max_loops": eff_max_loops,
+            "loop_threshold": float(cfg.loop_threshold),
+            "loop_tol": float(cfg.loop_tol),
+        }
+        (dst_path / "config.json").write_text(json.dumps(new_cfg, indent=2))
+
+        mx.save_safetensors(str(dst_path / "dense_weights.safetensors"), dense_weights)
+        del dense_weights
+        mx.clear_cache()
+        _link_or_copy_sidecars(src_path, dst_path, copy_ple=cfg.copy_ple)
+
+        # Step 4b: Layer-Local Differentiable Distillation (1+4 Routers + Pillar Scales + Pillar LoRA)
+        # Keep pretrained +1 shared_expert frozen by default so small-set calibration never perturbs general arithmetic.
+        kl_init: float | None = None
+        kl_final: float | None = None
+        eff_shared_lora = (
+            cfg.calibrate_shared_lora_rank
+            if cfg.calibrate_shared_lora_rank is not None
+            else (0 if pillar1_strategy == "keep_shared_expert" else cfg.calibrate_lora_rank)
+        )
+        if cfg.calibrate_kl_steps > 0 and routing_profile is not None and routing_profile.layer_io:
+            kl_init, kl_final = calibrate_4plus1_routers_kl(
+                dst_path,
+                routing_profile.layer_io,
+                bits=cfg.output_bits,
+                steps=cfg.calibrate_kl_steps,
+                lr=cfg.calibrate_kl_lr,
+                temperature=cfg.calibrate_kl_temp,
+                lora_rank=cfg.calibrate_lora_rank,
+                shared_lora_rank=eff_shared_lora,
+                max_um_gb=cfg.max_um_gb,
+                prompt_starts=routing_profile.prompt_starts or (0,),
+                closed_loop=cfg.closed_loop_distill,
+                closed_loop_weight=cfg.closed_loop_weight,
+                calibration_samples=routing_profile.calibration_samples,
+                max_per_prompt=routing_profile.max_per_prompt,
+                max_layer_io_tokens=routing_profile.max_layer_io_tokens,
+            )
+
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        packfile_mb = round(pack_path.stat().st_size / (1024 * 1024), 2)
+        esc_packfile_mb = (
+            round(esc_pack_path.stat().st_size / (1024 * 1024), 2)
+            if (esc_pack_path is not None and esc_pack_path.exists())
+            else 0.0
+        )
+        result = PillarCompressionResult(
+            source_dir=str(src_path),
+            out_dir=str(dst_path),
+            num_layers=len(layer_summaries),
+            num_experts_in=num_experts,
+            num_pillars=cfg.num_pillars,
+            top_k=min(cfg.top_k, cfg.num_pillars),
+            output_bits=cfg.output_bits,
+            packfile_path=str(pack_path),
+            packfile_mb=packfile_mb,
+            pillar1_strategy=pillar1_strategy,
+            aligned_neurons=cfg.align_neurons,
+            kl_steps=cfg.calibrate_kl_steps if kl_init is not None else 0,
+            kl_initial_loss=kl_init,
+            kl_final_loss=kl_final,
+            elapsed_s=elapsed_s,
+            escaped_layers=escaped_layers_sorted,
+            escaped_packfile_mb=esc_packfile_mb,
+            knowledge_first=kf_active,
+            knowledge_first_token=bool(cfg.knowledge_first_token),
+            adaptive_k=bool(cfg.adaptive_k),
+            interlinked=bool(cfg.interlinked),
+            max_loops=eff_max_loops,
+            loop_threshold=float(cfg.loop_threshold),
+            closed_loop_distill=bool(
+                cfg.closed_loop_distill
+                and kl_init is not None
+                and routing_profile is not None
+                and bool(routing_profile.calibration_samples)
+            ),
+            layers=layer_summaries,
+        )
+        (dst_path / "compression_manifest.json").write_text(json.dumps(asdict(result), indent=2))
+        return result

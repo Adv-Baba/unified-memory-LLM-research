@@ -8,9 +8,13 @@ Per 32-weight block (sorted by |w| to keep top K_active weights as True):
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows (Snapdragon X / Intel Windows)
+    fcntl = None  # type: ignore[assignment]
 import os
 import struct
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -22,7 +26,20 @@ import numpy as np
 MAGIC_2P1 = b"Q2P10001"
 PAGE_SIZE = 4096
 HEADER_SIZE = PAGE_SIZE
-F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48) if fcntl is not None else 0
+_O_RDONLY_BIN = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+
+
+def pread_exact(fd: int, size: int, offset: int, io_lock: threading.Lock | None = None) -> bytes:
+    """Portable positioned read (os.pread on macOS/Linux; locked lseek+read on Windows/Snapdragon)."""
+    if hasattr(os, "pread"):
+        return os.pread(fd, size, offset)
+    if io_lock is not None:
+        with io_lock:
+            os.lseek(fd, offset, os.SEEK_SET)
+            return os.read(fd, size)
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, size)
 
 LEVELS_16_32 = np.array([-1.42, -0.64, 0.64, 1.42], dtype=np.float32)
 LEVELS_8_32 = np.array([-1.36, -0.76, 0.76, 1.36], dtype=np.float32)
@@ -304,13 +321,14 @@ class Q2P1SSDStore:
 
     def __init__(self, packfile_path: str | Path, nocache: bool = True, io_threads: int = 8):
         self.path = Path(packfile_path)
-        self.fd = os.open(str(self.path), os.O_RDONLY)
-        if nocache:
+        self.fd = os.open(str(self.path), _O_RDONLY_BIN)
+        self._io_lock = threading.Lock()
+        if nocache and fcntl is not None and F_NOCACHE:
             try:
                 fcntl.fcntl(self.fd, F_NOCACHE, 1)
             except OSError:
                 pass
-        header = os.pread(self.fd, HEADER_SIZE, 0)
+        header = pread_exact(self.fd, HEADER_SIZE, 0, self._io_lock)
         magic, _ver, self.num_slots, self.d_model, self.d_ff, self.k_active, aligned_bytes = (
             struct.unpack("<8sIIIIII", header[:32])
         )
@@ -335,7 +353,7 @@ class Q2P1SSDStore:
 
     def _read_slot(self, slot: int) -> tuple[np.ndarray, ...]:
         offset = HEADER_SIZE + (slot % self.num_slots) * self.layout.aligned_bytes
-        raw = os.pread(self.fd, self.layout.aligned_bytes, offset)
+        raw = pread_exact(self.fd, self.layout.aligned_bytes, offset, self._io_lock)
         mv = memoryview(raw)
         return tuple(
             np.frombuffer(mv[s:e], dtype=dt).reshape(sh)

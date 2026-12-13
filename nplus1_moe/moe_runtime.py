@@ -16,8 +16,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
+from dataclasses import dataclass
 import json
 import math
+import os
+import platform
 import time
 import weakref
 from pathlib import Path
@@ -112,6 +115,30 @@ def restore_model_cache(cache: list[Any] | None, snap: list[Any] | None) -> None
 
 _COMPILED_SEL_CACHE: dict[tuple, Any] = {}
 
+# Decoder layers per zero-sync speculation chunk (one GPU sync per chunk; a miss replays the chunk).
+# With cold-expert skipping (DEFAULT_MIN_LOAD_K=1) misses are rare, so fewer syncs win. Measured on
+# qwen4-35b-a3b 4p1, M3 Max, 3x256-token decode: C=10 29.5 tok/s, C=5 26.9, C=2 27.8.
+DEFAULT_ZERO_SYNC_CHUNK = 10
+
+# Default expert-slab cap (GB of unified memory). Experts live on SSD and only a hot working set is
+# kept resident; 12 GB held ~98% of qwen4-35b-a3b 4p1's experts, i.e. the whole model. 6 GB keeps ~53%
+# resident (peak Metal 10.8 vs 15.3 GB) for ~22-25 vs ~27-33 tok/s decode on an M3 Max.
+DEFAULT_MAX_UM_GB = 6.0
+
+# Default prompt (prefill) chunk. Each chunk touches nearly every expert, so with a slab smaller than
+# the model every chunk re-streams the non-resident experts from SSD. Measured at the 6 GB cap
+# (qwen4-35b-a3b 4p1, M3 Max), 8.6K-token prompt: 512 -> 85 tok/s prefill, 58 GB read, 13.0 tok/s
+# reply; 1024 -> 137 tok/s, 41 GB, 18.3 tok/s. 26K-token prompt: 373 s -> 251 s, peak 11.1 -> 12.4 GB.
+DEFAULT_PREFILL_STEP_SIZE = 1024
+
+# Top-ranked experts that must be resident before a decode step runs. Lower-ranked cold experts with
+# router weight < 0.15 are skipped for that step (when resident experts hold >= 55% of the mass) and
+# prefetched in the background instead of stalling on SSD or replaying a zero-sync chunk.
+# None = same as min_k (the original behaviour: never skip any of the top min_k experts).
+# 1 keeps decode fidelity (teacher-forced NLL 0.106 vs 0.108, top-1 agreement 99.3% vs 98.6%) and
+# lifts decode from 26.5 to 29.5 tok/s on qwen4-35b-a3b 4p1 (M3 Max).
+DEFAULT_MIN_LOAD_K: int | None = 1
+
 
 def _get_compiled_gpu_selector(
     top_k: int,
@@ -120,8 +147,10 @@ def _get_compiled_gpu_selector(
     entropy_pruning: bool,
     entropy_scale: float,
     warmth_boost: float,
+    min_load_k: int | None = None,
 ):
-    key = (top_k, min_k, round(top_p, 6), entropy_pruning, round(entropy_scale, 6), round(warmth_boost, 6))
+    min_load_k = min_k if min_load_k is None else max(1, min(int(min_load_k), min_k))
+    key = (top_k, min_k, round(top_p, 6), entropy_pruning, round(entropy_scale, 6), round(warmth_boost, 6), min_load_k)
     fn = _COMPILED_SEL_CACHE.get(key)
     if fn is not None:
         return fn
@@ -155,17 +184,323 @@ def _get_compiled_gpu_selector(
         raw_slots = gpu_lut[idx_s]
         in_slab = raw_slots >= 0
         cached_mass = mx.sum(mx.where(keep & in_slab, p_s, 0.0))
-        must_load = (pos_arange < min_k) | (p_s >= 0.15) | (cached_mass < 0.55)
+        must_load = (pos_arange < min_load_k) | (p_s >= 0.15) | (cached_mass < 0.55)
         keep_final = keep & (in_slab | must_load)
         missed = keep_final & (~in_slab)
+        dropped = keep & (~keep_final)  # cold low-weight experts skipped this step -> background prefetch
 
         w_masked = mx.where(keep_final, p_s, 0.0)
         w_norm = w_masked / (mx.sum(w_masked) + 1e-9)
         safe_slots = mx.where(in_slab, raw_slots, 0)
-        return idx_s, safe_slots, w_norm, keep_final, missed
+        return idx_s, safe_slots, w_norm, keep_final, missed, dropped
 
     _COMPILED_SEL_CACHE[key] = _sel
     return _sel
+
+
+# ---------------------------------------------------------------------------
+# Cross-Platform Hardware Auto-Profile (Apple Silicon M1-M4 UM + Intel x86_64)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class HardwareProfile:
+    """Auto-detected memory/compute profile for Apple Silicon (M1-M4) and Intel (x86_64 / Core Ultra)."""
+
+    backend: str  # "apple_metal" | "intel_x86_cpu" | "cpu"
+    arch: str
+    device_name: str
+    total_memory_gb: float
+    working_set_gb: float
+    recommended_dense_bits: int | None
+    recommended_kv_bits: int | None
+    recommended_max_um_gb: float
+    recommended_cache_flush_interval: int
+    recommended_loop_threshold: float
+    recommended_coord_top_p: float
+    recommended_zero_sync: bool
+    recommended_zero_sync_chunk: int
+
+
+def detect_hardware_profile() -> HardwareProfile:
+    """Inspect unified memory & accelerator backend and return optimal runtime defaults."""
+    arch = platform.machine().lower()
+    metal_ok = False
+    try:
+        metal_ok = bool(hasattr(mx, "metal") and mx.metal.is_available())
+    except Exception:
+        metal_ok = False
+
+    if metal_ok:
+        info = {}
+        try:
+            info = mx.device_info()
+        except Exception:
+            info = {}
+        mem_gb = float(info.get("memory_size", 0)) / (1024**3)
+        ws_gb = float(info.get("max_recommended_working_set_size", 0)) / (1024**3)
+        dev_name = str(info.get("architecture", info.get("device_name", "apple_silicon")))
+        if mem_gb <= 0.0:
+            mem_gb = ws_gb / 0.75 if ws_gb > 0.0 else 16.0
+        if ws_gb <= 0.0:
+            ws_gb = mem_gb * 0.75
+
+        # Parse Apple GPU generation dynamically (g13=M1, g14=M2, g15=M3, g16=M4, g17=M5, g18+=M6+)
+        import re as _re
+        _m_gen = _re.search(r"g(\d+)", dev_name.lower())
+        gpu_gen = int(_m_gen.group(1)) if _m_gen else 15
+        # M5 / M6+ (g17+) have higher unified-memory bandwidth & GPU Neural Accelerators -> larger zero-sync chunks
+        hi_gen = gpu_gen >= 17
+
+        if mem_gb <= 18.0:
+            # 8-16 GB Apple Silicon Base (M1-M6+): 4-bit dense + 8-bit KV keeps long contexts fast with zero swap
+            return HardwareProfile(
+                backend="apple_metal",
+                arch=arch,
+                device_name=dev_name,
+                total_memory_gb=round(mem_gb, 1),
+                working_set_gb=round(ws_gb, 1),
+                recommended_dense_bits=4,
+                recommended_kv_bits=8,
+                recommended_max_um_gb=round(max(2.0, min(6.0, 0.75 * ws_gb - 2.0)), 1),
+                recommended_cache_flush_interval=128,
+                recommended_loop_threshold=0.50,
+                recommended_coord_top_p=0.80,
+                recommended_zero_sync=True,
+                recommended_zero_sync_chunk=10 if hi_gen else 8,
+            )
+        if mem_gb <= 40.0:
+            # 24-36 GB Apple Silicon Base/Pro (M1-M6+): 8-bit dense + 8-bit KV + fast early-exit 1+4 loop
+            return HardwareProfile(
+                backend="apple_metal",
+                arch=arch,
+                device_name=dev_name,
+                total_memory_gb=round(mem_gb, 1),
+                working_set_gb=round(ws_gb, 1),
+                recommended_dense_bits=8,
+                recommended_kv_bits=8,
+                recommended_max_um_gb=round(max(6.0, min(14.0 if hi_gen else 12.0, 0.80 * ws_gb - 4.0)), 1),
+                recommended_cache_flush_interval=256,
+                recommended_loop_threshold=0.50,
+                recommended_coord_top_p=0.80,
+                recommended_zero_sync=True,
+                recommended_zero_sync_chunk=12 if hi_gen else 10,
+            )
+        # 48-512 GB Apple Silicon Max & Ultra (M1-M6+): generous resident slab + high throughput (<=85% working set)
+        return HardwareProfile(
+            backend="apple_metal",
+            arch=arch,
+            device_name=dev_name,
+            total_memory_gb=round(mem_gb, 1),
+            working_set_gb=round(ws_gb, 1),
+            recommended_dense_bits=8,
+            recommended_kv_bits=8,
+            recommended_max_um_gb=round(max(12.0, min(48.0 if hi_gen else 32.0, 0.83 * ws_gb - 5.0)), 1),
+            recommended_cache_flush_interval=256,
+            recommended_loop_threshold=0.50,
+            recommended_coord_top_p=0.80,
+            recommended_zero_sync=True,
+            recommended_zero_sync_chunk=12 if hi_gen else 10,
+        )
+
+    # Non-Metal unified memory & CPU systems: Qualcomm Snapdragon (X Elite/Plus/X2 ARM64),
+    # Intel Core Ultra / x86_64 (Intel Mac / Windows / Linux), or generic ARM64/CPU.
+    is_x86 = arch in ("x86_64", "amd64", "i386")
+    is_arm64 = arch in ("arm64", "aarch64")
+    total_gb = 16.0
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+
+            class _MemStatEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatEx()
+            stat.dwLength = ctypes.sizeof(_MemStatEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                total_gb = float(stat.ullTotalPhys) / (1024**3)
+        except Exception:
+            pass
+    else:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            pg_sz = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and pg_sz > 0:
+                total_gb = (pages * pg_sz) / (1024**3)
+        except Exception:
+            pass
+
+    proc_parts = [platform.processor() or "", os.environ.get("PROCESSOR_IDENTIFIER", "")]
+    for probe_path in ("/sys/firmware/devicetree/base/model", "/proc/cpuinfo"):
+        try:
+            p_obj = Path(probe_path)
+            if p_obj.exists():
+                proc_parts.append(p_obj.read_text(errors="ignore")[:2048])
+        except Exception:
+            pass
+    proc_blob = " ".join(proc_parts).lower()
+    is_snapdragon = is_arm64 and any(
+        tok in proc_blob for tok in ("snapdragon", "qualcomm", "oryon", "kryo", "x1e", "x1p", "x2e", "qcom")
+    )
+
+    if is_snapdragon:
+        # Qualcomm Snapdragon X Elite / X Plus / X2 (16-64 GB LPDDR5X unified memory, ~135 GB/s, 10-12 Oryon cores)
+        dev_label = platform.processor() or "Qualcomm Snapdragon ARM64"
+        max_um = round(max(2.0, min(24.0, total_gb * (0.50 if total_gb <= 18.0 else 0.60))), 1)
+        return HardwareProfile(
+            backend="snapdragon_arm64_cpu",
+            arch=arch,
+            device_name=dev_label,
+            total_memory_gb=round(total_gb, 1),
+            working_set_gb=round(total_gb * 0.75, 1),
+            recommended_dense_bits=4,
+            recommended_kv_bits=8,
+            recommended_max_um_gb=max_um,
+            recommended_cache_flush_interval=128 if total_gb <= 18.0 else 256,
+            recommended_loop_threshold=0.50,
+            recommended_coord_top_p=0.80,
+            recommended_zero_sync=False,  # Oryon CPU exact early-exit skips loops 1..2 completely!
+            recommended_zero_sync_chunk=1,
+        )
+
+    return HardwareProfile(
+        backend="intel_x86_cpu" if is_x86 else "arm64_cpu" if is_arm64 else "cpu",
+        arch=arch,
+        device_name=platform.processor() or arch,
+        total_memory_gb=round(total_gb, 1),
+        working_set_gb=round(total_gb * 0.75, 1),
+        recommended_dense_bits=4,
+        recommended_kv_bits=8,
+        recommended_max_um_gb=round(max(2.0, min(16.0, total_gb * 0.45)), 1),
+        recommended_cache_flush_interval=128 if total_gb <= 18.0 else 256,
+        recommended_loop_threshold=0.50,
+        recommended_coord_top_p=0.80,
+        recommended_zero_sync=False,  # CPU benefits from exact Python early-exit (skips loops 1..2 completely!)
+        recommended_zero_sync_chunk=1,
+    )
+
+
+_COMPILED_COORD_CACHE: dict[tuple, Any] = {}
+
+
+def _get_compiled_coord_router(
+    num_experts: int,
+    adaptive_k: bool,
+    top_k: int,
+    coord_top_p: float,
+    coord_min_k: int,
+    coord_max_k: int,
+    interlinked: bool,
+):
+    """Fused @mx.compile 1+4 coordinated router + interlink weight transform (1 Metal graph!)."""
+    key = (num_experts, adaptive_k, top_k, round(coord_top_p, 6), coord_min_k, coord_max_k, interlinked)
+    fn = _COMPILED_COORD_CACHE.get(key)
+    if fn is not None:
+        return fn
+
+    P = int(num_experts)
+    min_k = max(1, min(int(coord_min_k), P))
+    max_k = max(min_k, min(int(coord_max_k), P))
+    tp = float(coord_top_p)
+    tk = int(top_k)
+
+    @mx.compile
+    def _coord(logits_1d: mx.array, link_mat: mx.array):
+        p_full = mx.softmax(logits_1d.astype(mx.float32), axis=-1)
+        conf = mx.max(p_full)
+        if adaptive_k:
+            if min_k == P and max_k == P:
+                probs = p_full
+            else:
+                order = mx.argsort(-p_full)
+                p_sorted = p_full[order]
+                cum_prev = mx.cumsum(p_sorted) - p_sorted
+                ranks = mx.arange(P, dtype=mx.int32)
+                keep_sorted = (ranks < min_k) | ((cum_prev < tp) & (ranks < max_k))
+                inv_oh = mx.arange(P, dtype=order.dtype) == order[:, None]
+                keep_orig = mx.any(keep_sorted[:, None] & inv_oh, axis=0)
+                p_masked = mx.where(keep_orig, p_full, 0.0)
+                probs = p_masked / (mx.sum(p_masked) + 1e-9)
+        elif tk < P:
+            top_idx = mx.argpartition(-logits_1d, tk - 1)[:tk]
+            top_p = mx.softmax(logits_1d[top_idx].astype(mx.float32), axis=-1)
+            oh = mx.arange(P, dtype=top_idx.dtype) == top_idx[:, None]
+            probs = mx.sum(top_p[:, None] * oh.astype(mx.float32), axis=0)
+        else:
+            probs = p_full
+
+        w_linked = (probs @ link_mat) if interlinked else probs
+        return w_linked, conf
+
+    _COMPILED_COORD_CACHE[key] = _coord
+    return _coord
+
+
+# ---------------------------------------------------------------------------
+# Coordinated 1+4 Adaptive Selection & Inter-Pillar Coupling Helpers
+# ---------------------------------------------------------------------------
+
+def _adaptive_coord_probs(
+    logits: mx.array,
+    *,
+    coord_top_p: float = 0.85,
+    coord_min_k: int = 1,
+    coord_max_k: int | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Coordinated 1..P adaptive pillar selection driven by +1 Knowledge (matches distillation exactly)."""
+    P = logits.shape[-1]
+    min_k = max(1, min(int(coord_min_k), P))
+    max_k = P if coord_max_k is None else max(min_k, min(int(coord_max_k), P))
+    p_full = mx.softmax(logits.astype(mx.float32), axis=-1)
+    conf = mx.max(p_full, axis=-1)
+    if min_k == P and max_k == P:
+        return p_full, conf
+
+    order = mx.argsort(-p_full, axis=-1)
+    p_sorted = mx.take_along_axis(p_full, order, axis=-1)
+    cum_prev = mx.cumsum(p_sorted, axis=-1) - p_sorted
+    ranks = mx.arange(P, dtype=mx.int32)
+    keep_sorted = (ranks < min_k) | ((cum_prev < float(coord_top_p)) & (ranks < max_k))
+
+    inv_one_hot = mx.arange(P, dtype=order.dtype) == order[..., None]
+    keep_orig = mx.any(keep_sorted[..., None] & inv_one_hot, axis=-2)
+    p_masked = mx.where(keep_orig, p_full, mx.array(0.0, dtype=mx.float32))
+    p_norm = p_masked / (mx.sum(p_masked, axis=-1, keepdims=True) + 1e-9)
+    return p_norm, conf
+
+
+def _build_pillar_link_matrix(pillar_link: mx.array) -> mx.array:
+    """Bounded `(P, P)` inter-pillar coupling matrix `I + 0.5 * tanh(off_diag(pillar_link))`."""
+    P = pillar_link.shape[0]
+    eye = mx.eye(P, dtype=mx.float32)
+    return eye + mx.tanh(pillar_link.astype(mx.float32)) * 0.5 * (1.0 - eye)
+
+
+def _extract_layer_loop_params(
+    dense_weights: dict[str, mx.array], layer_idx: int
+) -> tuple[mx.array | None, mx.array | None, mx.array | None]:
+    """Extract optional per-layer `(pillar_link, loop_scales, loop_feedback)` tensors from dense_weights."""
+    pl = ls = fb = None
+    suf_pl = f"layers.{layer_idx}.mlp.pillar_link"
+    suf_ls = f"layers.{layer_idx}.mlp.loop_scales"
+    suf_fb = f"layers.{layer_idx}.mlp.loop_feedback"
+    for k, v in dense_weights.items():
+        if k.endswith(suf_pl):
+            pl = v
+        elif k.endswith(suf_ls):
+            ls = v
+        elif k.endswith(suf_fb):
+            fb = v
+    return pl, ls, fb
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +522,21 @@ class _BaseFastSlabMoE(nn.Module):
         entropy_scale: float = 1.0,
         warmth_boost: float = 0.08,
         warmth_decay: float = 0.985,
+        slot_base: int | None = None,
+        knowledge_first: bool = False,
+        knowledge_first_token: bool = False,
+        min_load_k: int | None = None,
+        adaptive_k: bool = False,
+        coord_top_p: float = 0.85,
+        coord_min_k: int = 1,
+        coord_max_k: int | None = None,
+        interlinked: bool = False,
+        max_loops: int = 1,
+        loop_threshold: float = 0.75,
+        loop_tol: float = 0.05,
+        pillar_link: mx.array | None = None,
+        loop_scales: mx.array | None = None,
+        loop_feedback: mx.array | None = None,
     ):
         super().__init__()
         self.gate = orig_mlp.gate
@@ -195,9 +545,69 @@ class _BaseFastSlabMoE(nn.Module):
         self.shared_expert_gate = getattr(orig_mlp, "shared_expert_gate", None)
         self.layer_idx = int(layer_idx)
         self.num_experts = int(num_experts)
+        self.slot_base = int(slot_base) if slot_base is not None else self.layer_idx * self.num_experts
+        self.knowledge_first = bool(knowledge_first or knowledge_first_token)
+        self.knowledge_first_token = bool(knowledge_first_token)
+        self.adaptive_k = bool(adaptive_k)
+        self.coord_top_p = float(coord_top_p)
+        self.coord_min_k = max(1, min(int(coord_min_k), self.num_experts))
+        self.coord_max_k = (
+            self.num_experts
+            if coord_max_k is None
+            else max(self.coord_min_k, min(int(coord_max_k), self.num_experts))
+        )
+        self.interlinked = bool(interlinked)
+        self.max_loops = max(1, int(max_loops)) if self.interlinked else 1
+        self.loop_threshold = float(loop_threshold)
+        self.loop_tol = float(loop_tol)
+        self._coord_loop_active = bool(self.knowledge_first and (self.adaptive_k or self.interlinked))
+
+        if pillar_link is not None and pillar_link.shape == (self.num_experts, self.num_experts):
+            self.pillar_link = pillar_link.astype(mx.float32)
+        else:
+            self.pillar_link = mx.zeros((self.num_experts, self.num_experts), dtype=mx.float32)
+        self._link_mat = _build_pillar_link_matrix(self.pillar_link) if self.interlinked else None
+
+        if loop_scales is not None and loop_scales.shape == (self.max_loops,):
+            self.loop_scales = loop_scales.astype(mx.float32)
+        else:
+            self.loop_scales = mx.array(
+                [1.0] + [0.25 / (2 ** (r - 1)) for r in range(1, self.max_loops)], dtype=mx.float32
+            )
+        if loop_feedback is not None and loop_feedback.size == 1:
+            self.loop_feedback = loop_feedback.reshape(1).astype(mx.float32)
+        else:
+            self.loop_feedback = mx.array([0.25], dtype=mx.float32)
+        mx.eval(self.pillar_link, self.loop_scales, self.loop_feedback)
+        if self._link_mat is not None:
+            mx.eval(self._link_mat)
+        self._loop_scales_py = [float(v) for v in self.loop_scales.tolist()]
+        self._loop_feedback_val = float(np.clip(float(self.loop_feedback.item()), 0.0, 0.5))
+        self._all_pillar_idx = mx.arange(self.num_experts, dtype=mx.int32)
+        self._eye_link = mx.eye(self.num_experts, dtype=mx.float32)
+        mx.eval(self._all_pillar_idx, self._eye_link)
+        self._compiled_coord_tp = float(self.coord_top_p)
+        self._compiled_coord = (
+            _get_compiled_coord_router(
+                self.num_experts,
+                self.adaptive_k,
+                self.top_k,
+                self.coord_top_p,
+                self.coord_min_k,
+                self.coord_max_k,
+                self.interlinked,
+            )
+            if self._coord_loop_active
+            else None
+        )
+
+        self._decode_step = 0
         self.store = store
         self.top_p = float(top_p)
-        self.min_k = int(min_k)
+        self.min_k = max(1, min(int(min_k), self.top_k))
+        if min_load_k is None:
+            min_load_k = DEFAULT_MIN_LOAD_K
+        self.min_load_k = self.min_k if min_load_k is None else max(1, min(int(min_load_k), self.min_k))
         self.entropy_pruning = bool(entropy_pruning)
         self.entropy_scale = float(entropy_scale)
         self.warmth_boost = float(warmth_boost)
@@ -224,31 +634,89 @@ class _BaseFastSlabMoE(nn.Module):
         self._warmth_np = np.zeros((self.num_experts,), dtype=np.float32)
         self._gpu_warmth = mx.zeros((self.num_experts,), dtype=mx.float32)
         self._pos_arange = mx.arange(self.top_k, dtype=mx.float32)
-        mx.eval(self._gpu_lut, self._gpu_warmth, self._pos_arange)
+        self._zero_spec_record = (
+            mx.zeros((self.top_k,), dtype=mx.int32),
+            mx.zeros((self.top_k,), dtype=mx.bool_),
+            mx.zeros((self.top_k,), dtype=mx.bool_),
+            mx.zeros((self.top_k,), dtype=mx.bool_),
+        )
+        mx.eval(self._gpu_lut, self._gpu_warmth, self._pos_arange, *self._zero_spec_record)
 
         # Speculative zero-sync state (managed by top-level decode wrapper)
         self._spec_active = False
-        self._spec_record: tuple[mx.array, mx.array, mx.array] | None = None  # (idx_s, keep, missed)
+        # (idx_s, keep, missed, dropped)
+        self._spec_record: tuple[mx.array, mx.array, mx.array, mx.array] | None = None
         self._compiled_sel = _get_compiled_gpu_selector(
-            self.top_k, self.min_k, self.top_p, self.entropy_pruning, self.entropy_scale, self.warmth_boost
+            self.top_k, self.min_k, self.top_p, self.entropy_pruning, self.entropy_scale, self.warmth_boost,
+            self.min_load_k,
         )
         self._compiled_add_shared_1tok = None
+        self._compiled_shared_1tok = None
 
         self.decode_hits = 0
         self.decode_misses = 0
         self.prefetch_hits = 0
+        self.prefetch_drained = 0
+        self.skipped_cold_experts = 0
         self.entropy_pruned_experts = 0
+        self.coord_tokens = 0
+        self.coord_loops_total = 0
+        self.coord_active_pillars_total = 0
+
+    def set_min_load_k(self, min_load_k: int | None) -> None:
+        """Change how many top-ranked experts must be resident (None = min_k, the strict default)."""
+        self.min_load_k = self.min_k if min_load_k is None else max(1, min(int(min_load_k), self.min_k))
+
+    def set_coord_params(
+        self,
+        *,
+        loop_threshold: float | None = None,
+        coord_top_p: float | None = None,
+        max_loops: int | None = None,
+    ) -> None:
+        """Update 1+4 coordination parameters at runtime and refresh compiled router."""
+        if loop_threshold is not None:
+            self.loop_threshold = float(loop_threshold)
+        if coord_top_p is not None:
+            self.coord_top_p = float(coord_top_p)
+        if max_loops is not None:
+            self.max_loops = max(1, int(max_loops))
+            if len(self._loop_scales_py) < self.max_loops:
+                self._loop_scales_py.extend(
+                    0.25 / (2 ** (r - 1)) for r in range(len(self._loop_scales_py), self.max_loops)
+                )
+        if self._coord_loop_active:
+            self._compiled_coord_tp = float(self.coord_top_p)
+            self._compiled_coord = _get_compiled_coord_router(
+                self.num_experts,
+                self.adaptive_k,
+                self.top_k,
+                self.coord_top_p,
+                self.coord_min_k,
+                self.coord_max_k,
+                self.interlinked,
+            )
+        self._compiled_sel = _get_compiled_gpu_selector(
+            self.top_k, self.min_k, self.top_p, self.entropy_pruning, self.entropy_scale, self.warmth_boost,
+            self.min_load_k,
+        )
 
     def reset_stats(self):
         self.decode_hits = 0
         self.decode_misses = 0
         self.prefetch_hits = 0
+        self.prefetch_drained = 0
+        self.skipped_cold_experts = 0
         self.entropy_pruned_experts = 0
+        self.coord_tokens = 0
+        self.coord_loops_total = 0
+        self.coord_active_pillars_total = 0
 
     def reset_context_warmth(self):
         """Reset prompt context warmth (e.g., on /clear for a brand-new conversation)."""
         self._warmth_np.fill(0.0)
         self._gpu_warmth = mx.zeros((self.num_experts,), dtype=mx.float32)
+        self._decode_step = 0
 
     def _sync_gpu_warmth(self):
         self._gpu_warmth = mx.array(self._warmth_np, dtype=mx.float32)
@@ -373,14 +841,39 @@ class _BaseFastSlabMoE(nn.Module):
         pool = self.store._pool
         if pool is None:
             return
-        if len(self._inflight) > 8:
+        if len(self._inflight) > 64:
+            # Safety valve only: finished reads are normally moved into the slab by drain_prefetched().
             for k in list(self._inflight.keys()):
                 if getattr(self._inflight[k], "done", lambda: False)():
                     self._inflight.pop(k, None)
         for e in eids:
             if e not in self.eid_to_slot and e not in self._inflight:
-                slot = self.layer_idx * self.num_experts + e
+                slot = self.slot_base + e
                 self._inflight[e] = pool.submit(self.store._read_slot, slot)
+
+    def drain_prefetched(self) -> int:
+        """Move finished background SSD reads into the GPU slab. Call only at a sync point."""
+        if not self._inflight:
+            return 0
+        done = [e for e, f in self._inflight.items() if getattr(f, "done", lambda: True)()]
+        if not done:
+            return 0
+        fetched_e, fetched = [], []
+        for e in done:
+            fut = self._inflight.pop(e)
+            if e in self.eid_to_slot:
+                continue
+            try:
+                fetched.append(fut.result() if hasattr(fut, "result") else fut)
+            except Exception:
+                continue
+            fetched_e.append(e)
+        if fetched_e:
+            self._insert_np_batch_into_slab(fetched_e, fetched)
+            self.prefetch_drained += len(fetched_e)
+            self.store.stats.ssd_reads += len(fetched_e)
+            self.store.stats.ssd_bytes_read += len(fetched_e) * self.store.layout.aligned_bytes
+        return len(fetched_e)
 
     def _trigger_next_prefetch(self, top_eid: int) -> None:
         self._last_top_eid = top_eid
@@ -408,11 +901,11 @@ class _BaseFastSlabMoE(nn.Module):
             if self.store._pool is not None and len(fresh) > 1:
                 for e in fresh:
                     futs_map[e] = self.store._pool.submit(
-                        self.store._read_slot, self.layer_idx * self.num_experts + e
+                        self.store._read_slot, self.slot_base + e
                     )
             else:
                 for e in fresh:
-                    futs_map[e] = self.store._read_slot(self.layer_idx * self.num_experts + e)
+                    futs_map[e] = self.store._read_slot(self.slot_base + e)
 
         fetched = [
             futs_map[e].result() if hasattr(futs_map[e], "result") else futs_map[e]
@@ -471,27 +964,57 @@ class _BaseFastSlabMoE(nn.Module):
             kept_ps = [p_list[pos] for pos in order]
 
         # Context-warmth tail-miss gate (matches GPU zero-sync path identically!):
-        # Don't stall SSD for low-weight cold tail experts (pos >= min_k, p < 0.15) when
-        # warm resident experts already cover >= 55% of router probability mass.
-        if self._slabs is not None and len(kept_eids) > self.min_k:
+        # Don't stall SSD for low-weight cold experts (pos >= min_load_k, p < 0.15) when
+        # warm resident experts already cover >= 55% of router probability mass; prefetch them instead.
+        if self._slabs is not None and len(kept_eids) > self.min_load_k:
             in_slab = [e in self.eid_to_slot for e in kept_eids]
             cached_mass = sum(p for p, ok in zip(kept_ps, in_slab) if ok)
             if cached_mass >= 0.55:
-                filt_e, filt_p = [], []
+                filt_e, filt_p, skipped = [], [], []
                 for idx_pos, (e, p, ok) in enumerate(zip(kept_eids, kept_ps, in_slab)):
-                    if ok or idx_pos < self.min_k or p >= 0.15:
+                    if ok or idx_pos < self.min_load_k or p >= 0.15:
                         filt_e.append(e)
                         filt_p.append(p)
+                    else:
+                        skipped.append(e)
                 kept_eids, kept_ps = filt_e, filt_p
+                if skipped:
+                    self.skipped_cold_experts += len(skipped)
+                    self.prefetch_async(skipped)
 
         w_sum = sum(kept_ps) + 1e-9
         eids = kept_eids
         w_list = [v / w_sum for v in kept_ps]
         return eids, w_list
 
-    def _select_decode_experts_gpu(self, logits_1d: mx.array) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+    def _select_decode_experts_gpu(
+        self, logits_1d: mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]:
         """Compiled pure-GPU Entropy + Context-Warmth sorted selection (ZERO mx.eval!)."""
         return self._compiled_sel(logits_1d, self._gpu_warmth, self._gpu_lut, self._pos_arange)
+
+    def _compute_shared(self, x: mx.array) -> mx.array:
+        """Compute the always-active +1 Knowledge Pillar output (compiled for 1-token decode)."""
+        if x.ndim == 3 and x.shape[0] == 1 and x.shape[1] == 1:
+            fn = self._compiled_shared_1tok
+            if fn is None:
+                se = self.shared_expert
+                seg = self.shared_expert_gate
+                if seg is not None:
+                    @mx.compile
+                    def _fn(inp):
+                        return mx.sigmoid(seg(inp)) * se(inp)
+                else:
+                    @mx.compile
+                    def _fn(inp):
+                        return se(inp)
+                self._compiled_shared_1tok = _fn
+                fn = _fn
+            return fn(x)
+        sh = self.shared_expert(x)
+        if self.shared_expert_gate is not None:
+            sh = mx.sigmoid(self.shared_expert_gate(x)) * sh
+        return sh
 
     def _add_shared(self, y_routed: mx.array, x: mx.array) -> mx.array:
         if self.shared_expert is None:
@@ -538,6 +1061,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
     def _run_1tok_sync(self, x_1d: mx.array, eids: list[int], w_list: list[float]) -> mx.array:
         """Single-launch decode path: load misses directly into slab, then run 1 fused Metal call."""
+        self.drain_prefetched()
         if eids:
             self._record_coact_from_prev(eids[0])
             self._trigger_next_prefetch(eids[0])
@@ -585,13 +1109,16 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
             row_e = idx_np[t_i]
             row_w = w_np[t_i]
             for k_i in range(K):
+                w_val = float(row_w[k_i])
+                if abs(w_val) < 1e-7:
+                    continue
                 e = int(row_e[k_i])
                 if e not in tok_by_eid:
                     tok_by_eid[e] = [t_i]
-                    wt_by_eid[e] = [float(row_w[k_i])]
+                    wt_by_eid[e] = [w_val]
                 else:
                     tok_by_eid[e].append(t_i)
-                    wt_by_eid[e].append(float(row_w[k_i]))
+                    wt_by_eid[e].append(w_val)
 
         unique_eids = sorted(
             tok_by_eid.keys(),
@@ -616,7 +1143,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                 return None
             t0 = time.perf_counter()
             if pool is not None and len(batch_eids) > 1:
-                futs = [pool.submit(self.store._read_slot, self.layer_idx * self.num_experts + e) for e in batch_eids]
+                futs = [pool.submit(self.store._read_slot, self.slot_base + e) for e in batch_eids]
                 return (t0, batch_eids, futs)
             return (t0, batch_eids, None)
 
@@ -642,7 +1169,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
             if futs is not None:
                 fetched = [f.result() for f in futs]
             else:
-                fetched = [self.store._read_slot(self.layer_idx * self.num_experts + e) for e in batch_eids]
+                fetched = [self.store._read_slot(self.slot_base + e) for e in batch_eids]
             self.store.stats.ssd_read_time_s += time.perf_counter() - t0
             self.store.stats.ssd_reads += len(batch_eids)
             self.store.stats.ssd_bytes_read += len(batch_eids) * self.store.layout.aligned_bytes
@@ -671,16 +1198,243 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
         return y_acc.astype(orig_dtype)
 
+    def _route_coord_probs(self, logits: mx.array) -> tuple[mx.array, mx.array]:
+        if self.adaptive_k:
+            return _adaptive_coord_probs(
+                logits,
+                coord_top_p=self.coord_top_p,
+                coord_min_k=self.coord_min_k,
+                coord_max_k=self.coord_max_k,
+            )
+        p_full = mx.softmax(logits.astype(mx.float32), axis=-1)
+        conf = mx.max(p_full, axis=-1)
+        if self.top_k < self.num_experts:
+            top_idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
+            top_logits = mx.take_along_axis(logits, top_idx, axis=-1)
+            top_probs = mx.softmax(top_logits, axis=-1)
+            one_hot = mx.arange(self.num_experts, dtype=top_idx.dtype) == top_idx[..., None]
+            probs = mx.sum(top_probs[..., None] * one_hot.astype(mx.float32), axis=-2)
+        else:
+            probs = p_full
+        return probs, conf
+
+    def _run_1plus4_coord_1tok_gpu(self, x: mx.array, k_out: mx.array) -> mx.array:
+        """Zero-sync GPU 1+4 coordinated adaptive (1..4) interlinked iterative loop."""
+        D = x.shape[-1]
+        x_f32 = x.astype(mx.float32)
+        k_f32 = k_out.astype(mx.float32)
+        all_raw_slots = self._gpu_lut
+        in_slab = all_raw_slots >= 0
+        safe_slots = mx.where(in_slab, all_raw_slots, 0)
+
+        x_cur = x_f32
+        y_routed = mx.zeros((D,), dtype=mx.float32)
+        needed = mx.zeros((self.num_experts,), dtype=mx.bool_)
+        still_looping = mx.array(True, dtype=mx.bool_)
+        link_arg = self._link_mat if self._link_mat is not None else self._eye_link
+        if self._compiled_coord is not None and float(self.coord_top_p) != self._compiled_coord_tp:
+            self._compiled_coord_tp = float(self.coord_top_p)
+            self._compiled_coord = _get_compiled_coord_router(
+                self.num_experts,
+                self.adaptive_k,
+                self.top_k,
+                self.coord_top_p,
+                self.coord_min_k,
+                self.coord_max_k,
+                self.interlinked,
+            )
+        coord_fn = self._compiled_coord
+
+        for r in range(self.max_loops):
+            logits = self.gate(x_cur + k_f32)[0, 0]
+            if coord_fn is not None:
+                w_linked, conf = coord_fn(logits, link_arg)
+            else:
+                probs, conf = self._route_coord_probs(logits)
+                w_linked = (probs @ self._link_mat) if self._link_mat is not None else probs
+            step_gain = self._loop_scales_py[r]
+            if r == 0:
+                w_run = w_linked
+                needed = mx.abs(w_run) > 1e-7
+                y_step = self._fused_call(
+                    x_cur.reshape(D).astype(mx.float16), safe_slots, w_run, self._slabs
+                ).astype(mx.float32)
+                y_routed = step_gain * y_step
+                still_looping = conf < self.loop_threshold
+            else:
+                # Hardware zero-weight skip in Metal kernels exits immediately when still_looping is False!
+                w_run = mx.where(still_looping, w_linked, mx.array(0.0, dtype=mx.float32))
+                needed = needed | (mx.abs(w_run) > 1e-7)
+                y_step = self._fused_call(
+                    x_cur.reshape(D).astype(mx.float16), safe_slots, w_run, self._slabs
+                ).astype(mx.float32)
+                y_delta = mx.where(still_looping, step_gain * y_step, mx.array(0.0, dtype=mx.float32))
+                y_routed = y_routed + y_delta
+                step_norm = mx.sqrt(mx.sum(y_delta * y_delta) + 1e-12)
+                tot_norm = mx.sqrt(mx.sum(y_routed * y_routed) + 1e-12)
+                converged = (step_norm / tot_norm) < self.loop_tol
+                still_looping = still_looping & (conf < self.loop_threshold) & (~converged)
+
+            if r + 1 < self.max_loops:
+                x_cur = x_f32 + self._loop_feedback_val * y_routed.reshape(1, 1, D)
+
+        self._spec_record = (
+            self._all_pillar_idx,
+            needed,
+            needed & (~in_slab),
+            mx.zeros((self.num_experts,), dtype=mx.bool_),
+        )
+        return (y_routed.reshape(1, 1, D) + k_f32).astype(x.dtype)
+
+    def _run_1plus4_coord_1tok_sync(self, x: mx.array, k_out: mx.array) -> mx.array:
+        """Exact early-exit 1+4 coordinated adaptive (1..4) interlinked iterative loop."""
+        D = x.shape[-1]
+        x_f32 = x.astype(mx.float32)
+        k_f32 = k_out.astype(mx.float32)
+        x_cur = x_f32
+        y_routed = mx.zeros((D,), dtype=mx.float32)
+        self.coord_tokens += 1
+
+        for r in range(self.max_loops):
+            logits = self.gate(x_cur + k_f32)[0, 0]
+            probs, conf = self._route_coord_probs(logits)
+            w_linked = (probs @ self._link_mat) if self._link_mat is not None else probs
+            mx.eval(probs, conf, w_linked)
+            conf_val = float(conf.item())
+            p_list = [float(v) for v in probs.tolist()]
+            wl_list = [float(v) for v in w_linked.tolist()]
+            self.coord_loops_total += 1
+            self.coord_active_pillars_total += sum(1 for v in p_list if v > 1e-7)
+
+            eids = [p for p, wv in enumerate(wl_list) if abs(wv) > 1e-7]
+            w_sel = [wl_list[p] for p in eids]
+            if not eids:
+                break
+            y_step = self._run_1tok_sync(x_cur.reshape(D).astype(mx.float16), eids, w_sel).astype(mx.float32)
+            step_gain = self._loop_scales_py[r]
+            y_delta = step_gain * y_step
+            if r == 0:
+                y_routed = y_delta
+            else:
+                y_routed = y_routed + y_delta
+                step_norm = mx.sqrt(mx.sum(y_delta * y_delta) + 1e-12)
+                tot_norm = mx.sqrt(mx.sum(y_routed * y_routed) + 1e-12)
+                mx.eval(step_norm, tot_norm)
+                if float(step_norm.item()) / float(tot_norm.item()) < self.loop_tol:
+                    break
+
+            if conf_val >= self.loop_threshold or r + 1 >= self.max_loops:
+                break
+            x_cur = x_f32 + self._loop_feedback_val * y_routed.reshape(1, 1, D)
+
+        return (y_routed.reshape(1, 1, D) + k_f32).astype(x.dtype)
+
+    def _run_1plus4_coord_prefill(self, routed_x: mx.array, k_routed: mx.array) -> mx.array:
+        """Batched prefill 1+4 coordinated adaptive (1..4) interlinked iterative loop."""
+        B, L_r, D = routed_x.shape
+        T = B * L_r
+        P = self.num_experts
+        x_f32 = routed_x.astype(mx.float32)
+        k_f32 = k_routed.astype(mx.float32)
+        x_cur = x_f32
+        y_routed = mx.zeros((B, L_r, D), dtype=mx.float32)
+        active_mask: mx.array | None = None
+        all_idx = mx.broadcast_to(self._all_pillar_idx[None, :], (T, P))
+
+        for r in range(self.max_loops):
+            logits = self.gate(x_cur + k_f32)
+            probs, conf = self._route_coord_probs(logits)
+            w_linked = (probs @ self._link_mat) if self._link_mat is not None else probs
+            if r > 0:
+                assert active_mask is not None
+                w_linked = mx.where(active_mask[..., None], w_linked, mx.array(0.0, dtype=mx.float32))
+            y_step = self.forward_routed(
+                x_cur.reshape(T, D), all_idx, w_linked.reshape(T, P)
+            ).reshape(B, L_r, D).astype(mx.float32)
+            step_gain = self._loop_scales_py[r]
+            y_delta = step_gain * y_step
+            if r == 0:
+                y_routed = y_delta
+                active_mask = conf < self.loop_threshold
+            else:
+                assert active_mask is not None
+                y_delta = mx.where(active_mask[..., None], y_delta, mx.array(0.0, dtype=mx.float32))
+                y_routed = y_routed + y_delta
+                step_norm = mx.sqrt(mx.sum(y_delta * y_delta, axis=-1) + 1e-12)
+                tot_norm = mx.sqrt(mx.sum(y_routed * y_routed, axis=-1) + 1e-12)
+                converged = (step_norm / tot_norm) < self.loop_tol
+                active_mask = active_mask & (conf < self.loop_threshold) & (~converged)
+
+            if r + 1 >= self.max_loops:
+                break
+            any_act = mx.any(active_mask)
+            mx.eval(any_act)
+            if not bool(any_act.item()):
+                break
+            x_cur = x_f32 + self._loop_feedback_val * y_routed
+
+        return y_routed
+
     def __call__(self, x: mx.array) -> mx.array:
         orig_dtype = x.dtype
         B, L, D = x.shape
+
+        # Knowledge-First Hierarchical Routing (+1 Knowledge coordinates 1..4 interlinked pillars)
+        if self.knowledge_first and self.shared_expert is not None:
+            k_out = self._compute_shared(x)
+            if B == 1 and L == 1:
+                if self.knowledge_first_token and self._decode_step == 0:
+                    self._decode_step = 1
+                    if self._spec_active:
+                        self._spec_record = self._zero_spec_record
+                    return k_out.astype(orig_dtype)
+                self._decode_step += 1
+                if getattr(self, "_coord_loop_active", False):
+                    if self._spec_active and self._slabs is not None:
+                        return self._run_1plus4_coord_1tok_gpu(x, k_out)
+                    return self._run_1plus4_coord_1tok_sync(x, k_out)
+
+                logits = self.gate((x + k_out).astype(mx.float32))
+                if self._spec_active and self._slabs is not None:
+                    idx_s, safe_slots, w_norm, keep, missed, dropped = self._select_decode_experts_gpu(logits[0, 0])
+                    self._spec_record = (idx_s, keep, missed, dropped)
+                    x_1d = x.reshape(D).astype(mx.float16)
+                    y = self._fused_call(x_1d, safe_slots, w_norm, self._slabs)
+                    return (y.reshape(1, 1, D).astype(orig_dtype) + k_out).astype(orig_dtype)
+
+                eids, w_list = self._select_decode_experts(logits[0, 0])
+                x_1d = x.reshape(D).astype(mx.float16)
+                y = self._run_1tok_sync(x_1d, eids, w_list)
+                return (y.reshape(1, 1, D).astype(orig_dtype) + k_out).astype(orig_dtype)
+
+            first_chunk = self._decode_step == 0
+            self._decode_step += L
+            start = int(self.knowledge_first_token and first_chunk)
+            if start == L:
+                return k_out.astype(orig_dtype)
+            routed_x = x[:, start:, :]
+            k_routed = k_out[:, start:, :]
+            if getattr(self, "_coord_loop_active", False):
+                y_routed = self._run_1plus4_coord_prefill(routed_x, k_routed)
+            else:
+                logits = self.gate((routed_x + k_routed).astype(mx.float32))
+                idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
+                w = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
+                T = B * (L - start)
+                y_routed = self.forward_routed(
+                    routed_x.reshape(T, D), idx.reshape(T, self.top_k), w.reshape(T, self.top_k)
+                ).reshape(B, L - start, D)
+            if start:
+                y_routed = mx.concatenate([mx.zeros_like(k_out[:, :1, :]), y_routed], axis=1)
+            return (y_routed + k_out).astype(orig_dtype)
+
         logits = self.gate(x.astype(mx.float32))
 
         if B == 1 and L == 1:
             # FAST ZERO-SYNC SPECULATIVE GPU PATH (0 per-layer mx.eval!)
             if self._spec_active and self._slabs is not None:
-                idx_s, safe_slots, w_norm, keep, missed = self._select_decode_experts_gpu(logits[0, 0])
-                self._spec_record = (idx_s, keep, missed)
+                idx_s, safe_slots, w_norm, keep, missed, dropped = self._select_decode_experts_gpu(logits[0, 0])
+                self._spec_record = (idx_s, keep, missed, dropped)
                 x_1d = x.reshape(D).astype(mx.float16)
                 y = self._fused_call(x_1d, safe_slots, w_norm, self._slabs)
                 return self._add_shared(y.reshape(1, 1, D).astype(orig_dtype), x)
@@ -712,32 +1466,61 @@ class FastSlab4P1MoE(FastSlab2P1MoE):
         return q4p1_batched_matvec(x_sel, m, v, s)
 
 
+class _SynthesizedSharedExpert(nn.Module):
+    """SwiGLU +1 Knowledge Pillar attached when a base MoE architecture has no native `shared_expert`."""
+
+    def __init__(self, hidden_size: int, intermediate_size: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+def _attach_synthesized_shared_experts(model: nn.Module, dense_weights: dict[str, mx.array]) -> int:
+    """Instantiate `mlp.shared_expert` (and optional `shared_expert_gate`) on layers that carry synthesized +1 weights."""
+    layers = model.layers if hasattr(model, "layers") else model.model.layers
+    # Discover per-layer key prefix for shared_expert.gate_proj.weight
+    by_layer: dict[int, tuple[str, mx.array]] = {}
+    for k, v in dense_weights.items():
+        if k.endswith(".mlp.shared_expert.gate_proj.weight"):
+            marker = "layers."
+            idx = k.find(marker)
+            if idx < 0:
+                continue
+            rest = k[idx + len(marker) :]
+            lid_str = rest.split(".", 1)[0]
+            if lid_str.isdigit():
+                by_layer[int(lid_str)] = (k[: idx + len(marker)], v)
+    attached = 0
+    for lid, (prefix, g_w) in by_layer.items():
+        if not (0 <= lid < len(layers)):
+            continue
+        mlp = getattr(layers[lid], "mlp", None)
+        if mlp is None:
+            continue
+        if getattr(mlp, "shared_expert", None) is None:
+            down_key = f"{prefix}{lid}.mlp.shared_expert.down_proj.weight"
+            d_ff = int(g_w.shape[0])
+            d_model = int(dense_weights[down_key].shape[0]) if down_key in dense_weights else int(g_w.shape[1])
+            mlp.shared_expert = _SynthesizedSharedExpert(d_model, d_ff)
+            attached += 1
+        gate_key = f"{prefix}{lid}.mlp.shared_expert_gate.weight"
+        if gate_key in dense_weights and getattr(mlp, "shared_expert_gate", None) is None:
+            down_key = f"{prefix}{lid}.mlp.shared_expert.down_proj.weight"
+            sg_w = dense_weights[gate_key]
+            in_dim = int(dense_weights[down_key].shape[0]) if down_key in dense_weights else int(sg_w.shape[1])
+            mlp.shared_expert_gate = nn.Linear(in_dim, int(sg_w.shape[0]), bias=False)
+    return attached
+
+
 class FastSlab16P1MoE(FastSlab2P1MoE):
     """2-launch fused Metal MoE for Custom 16+1-bit (16:32, 9.0 bpw, exact FP16 on kept weights)."""
 
-    def __init__(
-        self,
-        orig_mlp,
-        layer_idx,
-        num_experts,
-        store,
-        top_p=0.85,
-        min_k=4,
-        entropy_pruning=True,
-        entropy_scale=1.0,
-        warmth_boost=0.08,
-    ):
-        super().__init__(
-            orig_mlp,
-            layer_idx,
-            num_experts,
-            store,
-            top_p=top_p,
-            min_k=min_k,
-            entropy_pruning=entropy_pruning,
-            entropy_scale=entropy_scale,
-            warmth_boost=warmth_boost,
-        )
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self._n_tensors = 6
 
     def _fused_call(self, x_1d, slot_ids, weights, tensors):
@@ -767,13 +1550,13 @@ class _ChunkController:
     """Coordinates C-layer zero-sync GPU speculation across consecutive decoder layers.
 
     Instead of 40 per-layer mx.eval() stalls (or a costly 40-layer full rollback on any miss),
-    groups layers into small chunks (default C=5 -> only 8 syncs/token!).
+    groups layers into small chunks (DEFAULT_ZERO_SYNC_CHUNK layers per sync).
     - On chunk hit (~88-98% of chunks): 5 layers execute in ONE pipelined Metal graph!
     - On chunk miss: restores ONLY those C layers' O(1) immutable cache pointers, batch-loads
       missing experts from SSD, and replays ONLY those C layers!
     """
 
-    def __init__(self, moes: list[_BaseFastSlabMoE], chunk_size: int = 10):
+    def __init__(self, moes: list[_BaseFastSlabMoE], chunk_size: int = DEFAULT_ZERO_SYNC_CHUNK):
         self.moes = moes
         self.chunk_size = max(1, int(chunk_size))
         self.enabled = True
@@ -851,6 +1634,14 @@ class _ChunkedDecoderLayer(nn.Module):
     def __call__(self, h: mx.array, *args, **kwargs) -> mx.array:
         ctrl = self._ctrl
         moe = self._moe
+        if moe is not None and moe.knowledge_first_token:
+            # Read the cache before attention advances it. A fresh prompt, cached
+            # continuation, and a replay must agree regardless of chunk length.
+            cache = _extract_cache_arg(args, kwargs)
+            if cache is None or cache.empty():
+                moe._decode_step = 0
+            elif moe._decode_step == 0:
+                moe._decode_step = 1
 
         # Fast bypass during prefill (L > 1), replay, or when disabled
         if (
@@ -896,7 +1687,8 @@ class _ChunkedDecoderLayer(nn.Module):
         # Inside an active speculative zero-sync chunk: snapshot only this layer's cache (O(1))
         c_arg = _extract_cache_arg(args, kwargs)
         c_snap = _snapshot_cache_item(c_arg)
-        ctrl._chunk_steps.append((self.inner, moe, args, kwargs, c_arg, c_snap))
+        step_snap = moe._decode_step if moe is not None else 0
+        ctrl._chunk_steps.append((self.inner, moe, args, kwargs, c_arg, c_snap, step_snap))
         h_out = self.inner(h, *args, **kwargs)
 
         if not self._is_chunk_end:
@@ -917,68 +1709,83 @@ class _ChunkedDecoderLayer(nn.Module):
                 return h_out
 
             ctrl.chunk_attempts += 1
-            all_missed = mx.stack([r[2] for r in records], axis=0)  # (C, top_k) bool
-            any_miss = mx.any(all_missed)
-            mx.eval(h_out, any_miss)
+            layer_missed = mx.stack([mx.any(r[2]) for r in records], axis=0)  # (C,) bool — works with heterogeneous top_k
+            any_miss = mx.any(layer_missed)
+            any_drop = mx.any(mx.stack([mx.any(r[3]) for r in records], axis=0))
+            mx.eval(h_out, any_miss, any_drop)
 
             if not bool(any_miss.item()):
                 ctrl.chunk_hits += 1
                 for m in chunk_moes:
                     m.decode_hits += m.min_k
+                if bool(any_drop.item()):
+                    _prefetch_dropped(chunk_moes, records)
                 return h_out
 
             # Miss in this C-layer chunk: batch-load missing experts & replay ONLY these C layers!
             ctrl.chunk_rollbacks += 1
-            all_idx = mx.stack([r[0] for r in records], axis=0)
-            mx.eval(all_missed, all_idx)
-            missed_np = np.asarray(all_missed)
-            idx_np = np.asarray(all_idx)
+            mx.eval(layer_missed)
+            layer_missed_np = np.asarray(layer_missed)
+            missed_positions = [pos for pos in range(len(chunk_moes)) if bool(layer_missed_np[pos])]
+            if missed_positions:
+                eval_arrs = []
+                for pos in missed_positions:
+                    eval_arrs.append(records[pos][2])
+                    eval_arrs.append(records[pos][0])
+                mx.eval(*eval_arrs)
+                for pos in missed_positions:
+                    row_m = np.asarray(records[pos][2])
+                    row_i = np.asarray(records[pos][0])
+                    miss_eids = [int(row_i[j]) for j in range(row_m.shape[0]) if row_m[j]]
+                    if miss_eids:
+                        chunk_moes[pos]._ensure_loaded(miss_eids, into_slab=True)
 
-            for pos, m in enumerate(chunk_moes):
-                row_m = missed_np[pos]
-                if row_m.any():
-                    miss_eids = [int(idx_np[pos, j]) for j in range(row_m.shape[0]) if row_m[j]]
-                    m._ensure_loaded(miss_eids, into_slab=True)
-
-            # Restore ONLY this chunk's cache snapshots (O(1) pointer restore!)
-            for _lyr, _m, _a, _kw, c_obj, c_sn in chunk_steps:
+            # Restore ONLY this chunk's cache snapshots & decode step counters (O(1) restore!)
+            for _lyr, _m, _a, _kw, c_obj, c_sn, st_sn in chunk_steps:
                 _restore_cache_item(c_obj, c_sn)
+                if _m is not None:
+                    _m._decode_step = st_sn
 
             # Replay ONLY these C layers (zero-sync if 1 layer missed, else exact sync!)
-            n_miss_layers = int(missed_np.any(axis=1).sum())
+            n_miss_layers = len(missed_positions)
             if n_miss_layers >= 3:
                 # Chunk is still cold (3+ layers missed in one step) -> brief 2-token sync warmup
                 ctrl._chunk_cooldown[chunk_id] = 2
             h_rep = chunk_start_h
             if n_miss_layers == 1:
                 # Fast zero-sync retry for single-layer miss (almost always 100% hit!)
-                retry_snaps = [_snapshot_cache_item(c_obj) for _, _, _, _, c_obj, _ in chunk_steps]
+                retry_snaps = [(_snapshot_cache_item(c_obj), (_m._decode_step if _m is not None else 0)) for _, _m, _, _, c_obj, _, _ in chunk_steps]
                 for m in chunk_moes:
                     m._spec_active = True
                     m._spec_record = None
                 try:
-                    for lyr, _m, a, kw, _c, _sn in chunk_steps:
+                    for lyr, _m, a, kw, _c, _sn, _st in chunk_steps:
                         h_rep = lyr(h_rep, *a, **kw)
                 finally:
                     for m in chunk_moes:
                         m._spec_active = False
                 recs2 = [m._spec_record for m in chunk_moes]
                 if all(r is not None for r in recs2):
-                    am2 = mx.stack([r[2] for r in recs2], axis=0)
-                    any_m2 = mx.any(am2)
-                    mx.eval(h_rep, any_m2)
+                    lm2 = mx.stack([mx.any(r[2]) for r in recs2], axis=0)
+                    any_m2 = mx.any(lm2)
+                    any_d2 = mx.any(mx.stack([mx.any(r[3]) for r in recs2], axis=0))
+                    mx.eval(h_rep, any_m2, any_d2)
                     if not bool(any_m2.item()):
                         for m in chunk_moes:
                             m.decode_hits += m.min_k
+                        if bool(any_d2.item()):
+                            _prefetch_dropped(chunk_moes, recs2)
                         return h_rep
                 # Rare cascading miss: restore and run exact sync replay for this chunk
-                for (_lyr, _m, _a, _kw, c_obj, _sn), r_sn in zip(chunk_steps, retry_snaps):
+                for (_lyr, _m, _a, _kw, c_obj, _sn, _st), (r_sn, r_st) in zip(chunk_steps, retry_snaps):
                     _restore_cache_item(c_obj, r_sn)
+                    if _m is not None:
+                        _m._decode_step = r_st
 
             ctrl._replaying = True
             try:
                 h_rep = chunk_start_h
-                for lyr, _m, a, kw, _c, _sn in chunk_steps:
+                for lyr, _m, a, kw, _c, _sn, _st in chunk_steps:
                     h_rep = lyr(h_rep, *a, **kw)
             finally:
                 ctrl._replaying = False
@@ -992,9 +1799,28 @@ class _ChunkedDecoderLayer(nn.Module):
             for m in chunk_moes:
                 m._spec_active = False
                 m._spec_record = None
+            # h_out / h_rep has been evaluated: safe point to move finished prefetches into the slabs.
+            for m in chunk_moes:
+                m.drain_prefetched()
 
 
-def install_chunked_zero_sync(model: nn.Module, moes: list[_BaseFastSlabMoE], chunk_size: int = 10) -> _ChunkController:
+def _prefetch_dropped(chunk_moes: list[_BaseFastSlabMoE], records: list[tuple]) -> None:
+    """Start background SSD reads for cold experts the GPU selector skipped this step."""
+    arrs = [a for r in records for a in (r[0], r[3])]
+    mx.eval(*arrs)
+    for m, r in zip(chunk_moes, records):
+        drop = np.asarray(r[3])
+        if not drop.any():
+            continue
+        idx = np.asarray(r[0])
+        eids = [int(idx[j]) for j in range(drop.shape[0]) if drop[j]]
+        m.skipped_cold_experts += len(eids)
+        m.prefetch_async(eids)
+
+
+def install_chunked_zero_sync(
+    model: nn.Module, moes: list[_BaseFastSlabMoE], chunk_size: int = DEFAULT_ZERO_SYNC_CHUNK
+) -> _ChunkController:
     """Wrap model's decoder layers in C-layer zero-sync chunks (works across all mlx-lm MoEs)."""
     container = model.model if (hasattr(model, "model") and hasattr(model.model, "layers")) else model
     layers = container.layers
@@ -1066,27 +1892,56 @@ def configure_dynamic_slab(moes, store, max_um_gb: float, model=None) -> tuple[i
     num_layers = max(len(moes), 1)
     expert_bytes = _gpu_expert_bytes(store)
     total_budget = int(effective_gb * (1024**3))
-    max_per_layer = max(8, total_budget // (num_layers * expert_bytes))
-    # Never exceed hard 0.88 * rec_bytes ceiling even if min-8 floor would overshoot on small-RAM Macs
     if rec_bytes > 0:
         hard_slab_budget = max(0, int(0.88 * rec_bytes) - dense_bytes)
-        hard_max_per_layer = max(1, hard_slab_budget // (num_layers * expert_bytes))
-        if max_per_layer > hard_max_per_layer:
-            max_per_layer = hard_max_per_layer
-    num_experts_total = getattr(moes[0], "num_experts", 0) if moes else 0
-    if num_experts_total > 0:
-        max_per_layer = min(max_per_layer, int(num_experts_total))
+        if hard_slab_budget > 0:
+            total_budget = min(total_budget, hard_slab_budget)
+
+    # Water-filling per-layer budget using each layer's own store (so 4-pillar layers take 100%
+    # residency first and leave remaining budget for any 256-expert escaped layers!).
+    per_layer_eb = [_gpu_expert_bytes(getattr(m, "store", store)) for m in moes]
+    remaining_budget = total_budget
+    unassigned = list(range(len(moes)))
+    layer_caps: dict[int, int] = {}
+    while unassigned:
+        fair_bytes = remaining_budget // len(unassigned)
+        filled_any = False
+        still_open = []
+        for idx in unassigned:
+            m_ne = int(getattr(moes[idx], "num_experts", 0) or 0)
+            eb = max(per_layer_eb[idx], 1)
+            full_bytes = m_ne * eb if m_ne > 0 else 0
+            if m_ne > 0 and full_bytes <= fair_bytes:
+                layer_caps[idx] = m_ne
+                remaining_budget = max(0, remaining_budget - full_bytes)
+                filled_any = True
+            else:
+                still_open.append(idx)
+        if not filled_any:
+            for idx in still_open:
+                m_ne = int(getattr(moes[idx], "num_experts", 0) or 0)
+                eb = max(per_layer_eb[idx], 1)
+                cap = max(1, fair_bytes // eb)
+                layer_caps[idx] = min(cap, m_ne) if m_ne > 0 else cap
+            break
+        unassigned = still_open
 
     staging_budget = min(int(0.10 * total_budget), 1024 * 1024 * 1024)
-    flush_every_n = max(4, min(32, staging_budget // (num_layers * expert_bytes)))
+    flush_every_n = max(4, min(32, staging_budget // max(num_layers * expert_bytes, 1)))
+    max_per_layer = 0
     for idx, m in enumerate(moes):
-        m.max_slab_experts = max_per_layer
+        m_cap = layer_caps.get(idx, max(1, total_budget // max(num_layers * expert_bytes, 1)))
+        m.max_slab_experts = m_cap
         m.flush_pending_threshold = flush_every_n
+        if m_cap > max_per_layer:
+            max_per_layer = m_cap
         slab_m = getattr(m, "slab", m)
         slab_next = getattr(moes[idx + 1], "slab", moes[idx + 1]) if idx + 1 < len(moes) else None
         slab_prev = getattr(moes[idx - 1], "slab", moes[idx - 1]) if idx > 0 else None
         slab_m._next_ref = weakref.ref(slab_next) if slab_next is not None else None
         slab_m._prev_ref = weakref.ref(slab_prev) if slab_prev is not None else None
+    if max_per_layer == 0:
+        max_per_layer = max(1, total_budget // max(num_layers * expert_bytes, 1))
     return max_per_layer, flush_every_n
 
 
@@ -1201,15 +2056,18 @@ def load_nplus1_model(
     zero_sync: bool = True,
     dense_bits: int | None = None,
     load_vision: bool = False,
+    min_load_k: int | None = None,
+    loop_threshold: float | None = None,
+    coord_top_p: float | None = None,
 ):
     """Load any converted nplus1-moe directory (dense_weights.safetensors + experts_*.bin)."""
     model_dir = Path(model_dir)
     if mode == "16p1":
-        matches = sorted(model_dir.glob("*16p1bit*.bin"))
+        matches = sorted(p for p in model_dir.glob("*16p1bit*.bin") if "escaped" not in p.name)
     elif mode == "4p1":
-        matches = sorted(model_dir.glob("*4p1bit*.bin"))
+        matches = sorted(p for p in model_dir.glob("*4p1bit*.bin") if "escaped" not in p.name)
     else:
-        matches = sorted(model_dir.glob("*2p1bit*.bin"))
+        matches = sorted(p for p in model_dir.glob("*2p1bit*.bin") if "escaped" not in p.name)
     if not matches:
         raise FileNotFoundError(
             f"No {mode} packfile found in {model_dir}. Run `python3 scripts/convert.py --bits {mode}` first (one-time conversion)."
@@ -1226,6 +2084,20 @@ def load_nplus1_model(
     tc = cfg.get("text_config", cfg)
     model_cls, args_cls = _get_classes(cfg)
     model = model_cls(args_cls.from_dict(cfg))
+
+    # Optional escaped (uncompressed) MoE layers — e.g. final layer 39 kept at full 256 experts
+    esc_cfg = cfg.get("nplus1_escape_layers") or {}
+    esc_layers = [int(x) for x in esc_cfg.get("layers", [])]
+    esc_set = set(esc_layers)
+    esc_num_experts = int(esc_cfg.get("num_experts", tc["num_experts"]))
+    esc_top_k = int(esc_cfg.get("top_k", tc.get("num_experts_per_tok", 8)))
+    if esc_set:
+        _layers_init = model.layers if hasattr(model, "layers") else model.model.layers
+        _hidden = int(tc["hidden_size"])
+        for i in esc_layers:
+            if 0 <= i < len(_layers_init) and hasattr(_layers_init[i], "mlp") and hasattr(_layers_init[i].mlp, "gate"):
+                _layers_init[i].mlp.gate = nn.Linear(_hidden, esc_num_experts, bias=False)
+                _layers_init[i].mlp.top_k = esc_top_k
 
     # Defer vision_tower in text-only startup (0.00 GB RAM; dynamically loaded on demand if pixel_values arrive!)
     vision_cls = None
@@ -1252,6 +2124,9 @@ def load_nplus1_model(
     if hasattr(model, "sanitize"):
         dense_weights = model.sanitize(dense_weights)
 
+    # Attach synthesized +1 Knowledge Pillar submodules before quantize/load_weights for non-shared-expert architectures
+    _attach_synthesized_shared_experts(model, dense_weights)
+
     quant_prefixes = {k.rsplit(".scales", 1)[0] for k in dense_weights if k.endswith(".scales")}
 
     def _quant_pred(p, m):
@@ -1266,43 +2141,119 @@ def load_nplus1_model(
     if quant_prefixes:
         nn.quantize(model, group_size=q_cfg["group_size"], bits=q_cfg["bits"], class_predicate=_quant_pred)
     if mode == "16p1":
-        store = Q16P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        store_cls = Q16P1SSDStore
         cls = FastSlab16P1MoE
     elif mode == "4p1":
-        store = Q4P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        store_cls = Q4P1SSDStore
         cls = FastSlab4P1MoE
     else:
-        store = Q2P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        store_cls = Q2P1SSDStore
         cls = FastSlab2P1MoE
+
+    store = store_cls(pack_path, nocache=True, io_threads=io_threads)
+    esc_store = None
+    if esc_set:
+        esc_pack_name = esc_cfg.get("packfile")
+        esc_pack_path = (model_dir / esc_pack_name) if esc_pack_name else None
+        if esc_pack_path is None or not esc_pack_path.exists():
+            raise FileNotFoundError(
+                f"Escaped layer packfile missing in {model_dir}: expected {esc_pack_name}"
+            )
+        esc_store = store_cls(esc_pack_path, nocache=True, io_threads=io_threads)
 
     num_experts = tc["num_experts"]
     if ple_store is not None:
         attach_ssd_ple(model, ple_store)
+
+    if ple_store is not None or esc_store is not None:
         orig_close = store.close
 
         def _close_all():
-            ple_store.close()
+            if ple_store is not None:
+                ple_store.close()
+            if esc_store is not None:
+                esc_store.close()
             orig_close()
 
         store.close = _close_all
 
     model.load_weights(list(dense_weights.items()), strict=False)
 
+    kf_cfg = cfg.get("nplus1_knowledge_first") or {}
+    kf_enabled = bool(kf_cfg.get("enabled", False))
+    kf_first_token = bool(kf_cfg.get("first_token_only", False))
+    kf_adaptive_k = bool(kf_cfg.get("adaptive_k", False))
+    kf_coord_top_p = float(coord_top_p) if coord_top_p is not None else float(kf_cfg.get("coord_top_p", 0.85))
+    kf_coord_min_k = int(kf_cfg.get("coord_min_k", 1))
+    kf_coord_max_k = int(kf_cfg.get("coord_max_k", num_experts))
+    kf_interlinked = bool(kf_cfg.get("interlinked", False))
+    kf_max_loops = int(kf_cfg.get("max_loops", 1))
+    kf_loop_threshold = float(loop_threshold) if loop_threshold is not None else float(kf_cfg.get("loop_threshold", 0.75))
+    kf_loop_tol = float(kf_cfg.get("loop_tol", 0.05))
+
     layers = model.layers if hasattr(model, "layers") else model.model.layers
     moes = []
+    comp_pos = 0
+    esc_pos = 0
+    missing_shared_warned = False
     for i, layer in enumerate(layers):
         if hasattr(layer, "mlp") and hasattr(layer.mlp, "switch_mlp"):
-            m = cls(
-                layer.mlp,
-                i,
-                num_experts,
-                store,
-                top_p=top_p,
-                min_k=min_k,
-                entropy_pruning=entropy_pruning,
-                entropy_scale=entropy_scale,
-                warmth_boost=warmth_boost,
-            )
+            if i in esc_set and esc_store is not None:
+                m = cls(
+                    layer.mlp,
+                    i,
+                    esc_num_experts,
+                    esc_store,
+                    top_p=top_p,
+                    min_k=min_k,
+                    entropy_pruning=entropy_pruning,
+                    entropy_scale=entropy_scale,
+                    warmth_boost=warmth_boost,
+                    slot_base=esc_pos * esc_num_experts,
+                )
+                esc_pos += 1
+            else:
+                # For compact 4+1 checkpoints (<= 8 pillars, 100% resident in RAM), keep exact top-k
+                # without cold-expert skipping unless the caller explicitly passed min_load_k.
+                is_compact_pillars = int(num_experts) <= 8
+                pl_w, ls_w, fb_w = _extract_layer_loop_params(dense_weights, i)
+                m = cls(
+                    layer.mlp,
+                    i,
+                    num_experts,
+                    store,
+                    top_p=top_p,
+                    min_k=min_k,
+                    entropy_pruning=entropy_pruning,
+                    entropy_scale=entropy_scale,
+                    warmth_boost=warmth_boost,
+                    slot_base=comp_pos * num_experts,
+                    knowledge_first=kf_enabled,
+                    knowledge_first_token=kf_first_token,
+                    min_load_k=(
+                        min_load_k
+                        if min_load_k is not None
+                        else (max(1, min(int(min_k), int(layer.mlp.top_k))) if is_compact_pillars else None)
+                    ),
+                    adaptive_k=kf_adaptive_k,
+                    coord_top_p=kf_coord_top_p,
+                    coord_min_k=kf_coord_min_k,
+                    coord_max_k=kf_coord_max_k,
+                    interlinked=kf_interlinked,
+                    max_loops=kf_max_loops,
+                    loop_threshold=kf_loop_threshold,
+                    loop_tol=kf_loop_tol,
+                    pillar_link=pl_w,
+                    loop_scales=ls_w,
+                    loop_feedback=fb_w,
+                )
+                if kf_enabled and m.shared_expert is None and not missing_shared_warned:
+                    print(
+                        f"[1+4 Warning] nplus1_knowledge_first is enabled in {model_dir.name}, "
+                        f"but layer {i} has no shared_expert (+1 Knowledge Pillar); falling back to gate(x)."
+                    )
+                    missing_shared_warned = True
+                comp_pos += 1
             layer.mlp = m
             moes.append(m)
 
@@ -1340,8 +2291,13 @@ def load_nplus1_model(
             keep_loaded=bool(load_vision),
         )
 
-    if zero_sync and moes:
-        install_chunked_zero_sync(model, moes, chunk_size=10)
+    if min_load_k is not None:
+        for m in moes:
+            m.set_min_load_k(min_load_k)
+
+    if moes and (zero_sync or kf_first_token):
+        ctrl = install_chunked_zero_sync(model, moes)
+        ctrl.enabled = zero_sync
 
     tokenizer = load_tokenizer(model_dir)
-    return model, tokenizer, store, moes, len(moes) * num_experts
+    return model, tokenizer, store, moes, sum(m.num_experts for m in moes)

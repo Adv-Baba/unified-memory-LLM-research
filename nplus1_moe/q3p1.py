@@ -12,9 +12,13 @@ Design pattern:
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows (Snapdragon X / Intel Windows)
+    fcntl = None  # type: ignore[assignment]
 import os
 import struct
+import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -32,7 +36,9 @@ from .q2p1 import (
     LEVELS_16_32,
     PAGE_SIZE,
     StreamStats,
+    _O_RDONLY_BIN,
     align_up,
+    pread_exact,
     q2p1_batched_matvec,
     q2p1_fused_moe_forward,
     quantize_2p1bit_sorted,
@@ -156,13 +162,14 @@ class Q3P1SSDStore:
 
     def __init__(self, path: str | Path, nocache: bool = True, io_threads: int = 8):
         self.path = Path(path)
-        self.fd = os.open(str(self.path), os.O_RDONLY)
-        if nocache:
+        self.fd = os.open(str(self.path), _O_RDONLY_BIN)
+        self._io_lock = threading.Lock()
+        if nocache and fcntl is not None and F_NOCACHE:
             try:
                 fcntl.fcntl(self.fd, F_NOCACHE, 1)
             except OSError:
                 pass
-        hdr = os.pread(self.fd, HEADER_SIZE, 0)
+        hdr = pread_exact(self.fd, HEADER_SIZE, 0, self._io_lock)
         magic, _ver, total_slots, d_model, d_ff, k_active, rank, aligned_bytes = struct.unpack("<8sIIIIIII", hdr[:36])
         if magic != MAGIC_3P1:
             raise ValueError(f"Bad Q3P1 magic {magic!r} in {self.path}")
@@ -182,7 +189,7 @@ class Q3P1SSDStore:
         self.stats = StreamStats()
 
     def _read_slot(self, slot: int) -> tuple[np.ndarray, ...]:
-        buf = os.pread(self.fd, self.layout.aligned_bytes, HEADER_SIZE + (slot % self.total_slots) * self.layout.aligned_bytes)
+        buf = pread_exact(self.fd, self.layout.aligned_bytes, HEADER_SIZE + (slot % self.total_slots) * self.layout.aligned_bytes, self._io_lock)
         mv = memoryview(buf)
         return tuple(np.frombuffer(mv[s:e], dtype=dt).reshape(sh) for _, s, e, sh, dt in self.layout.slices)
 
