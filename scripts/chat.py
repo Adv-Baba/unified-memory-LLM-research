@@ -197,6 +197,11 @@ _STOPWORDS = frozenset({
     "example", "examples", "please", "thanks", "thank", "sure", "okay", "required",
     "safely", "properly", "correctly", "exactly", "clearly", "concisely", "detail",
     "details", "python", "code", "script", "program", "function", "file", "data",
+    # Generic benchmark / formatting / schema words that shouldn't link unrelated tasks
+    "json", "raw", "extract", "schema", "field", "fields", "null", "float", "string",
+    "integer", "boolean", "format", "formatted", "valid", "clean", "final", "step",
+    "steps", "state", "rule", "rules", "value", "values", "array", "object", "markdown",
+    "fence", "fences", "snippet", "missing", "unreadable", "matching", "below",
 })
 
 
@@ -228,12 +233,13 @@ def _estimate_tokens(text: str, tokenizer) -> int:
 
 
 def _clean_assistant_for_history(reply_text: str) -> str:
-    """Strip internal <think>...</think> reasoning from stored history so multi-turn stays clean."""
-    if "</think>" in reply_text:
-        after = reply_text.split("</think>", 1)[1].strip()
-        if after:
-            return after
-    return reply_text
+    """Strip all <think>...</think> (and unclosed <think>...) blocks from stored history."""
+    cleaned = re.sub(r"<think>.*?</think>", "", reply_text, flags=re.DOTALL | re.IGNORECASE).strip()
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>", 1)[1].strip()
+    if "<think>" in cleaned.lower():
+        cleaned = re.split(r"<think>", cleaned, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+    return cleaned
 
 
 def _manage_history(
@@ -257,14 +263,16 @@ def _manage_history(
     turns_text = "\n".join(m["content"] for m in turns)
     turns_tokens = _estimate_tokens(turns_text, tokenizer)
 
-    # 1. Detect clear switch to an unrelated standalone task when prior context is substantial
-    if auto_clear and turns_tokens > 256:
+    # 1. Detect clear switch to an unrelated standalone task after any completed prior turn
+    if auto_clear and turns_tokens > 32:
         has_followup = _is_followup_prompt(new_prompt)
         new_content = _content_words(new_prompt)
         prev_user = next((m["content"] for m in reversed(turns) if m["role"] == "user"), "")
         prev_asst = next((m["content"] for m in reversed(turns) if m["role"] == "assistant"), "")
         prev_content = _content_words(prev_user) | _content_words(prev_asst)
-        if not has_followup and len(new_content) >= 4 and len(new_content & prev_content) == 0:
+        overlap = len(new_content & prev_content)
+        min_shared = 2 if len(new_content) >= 8 and len(prev_content) >= 8 else 1
+        if not has_followup and len(new_content) >= 4 and overlap < min_shared:
             return (
                 sys_prefix,
                 "Auto-context: detected new unrelated task — cleared old history (GPU slab stays warm)",
