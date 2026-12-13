@@ -354,6 +354,13 @@ def main():
     parser.add_argument("--system", default="You are a helpful, concise AI assistant.")
     args = parser.parse_args()
 
+    # Support running `python3 scripts/chat.py --model-dir ./models/convert/...` from inside nplus1-moe/
+    # when models/ lives in the parent workspace root.
+    if not Path(args.model_dir).exists():
+        _parent_cand = Path(__file__).resolve().parent.parent.parent / args.model_dir
+        if _parent_cand.exists():
+            args.model_dir = str(_parent_cand)
+
     if args.auto_tune:
         hw = detect_hardware_profile()
         if args.dense_bits is None:
@@ -405,10 +412,17 @@ def main():
         coord_top_p=args.coord_top_p,
     )
     max_per_layer, flush_n = configure_dynamic_slab(moes, store, args.max_um_gb, model=model)
-    eff_cap_gb = max_per_layer * max(len(moes), 1) * _gpu_expert_bytes(store) / (1024**3)
+    all_stores = list({id(m.store): m.store for m in moes}.values()) or [store]
+    eff_cap_gb = sum(m.max_slab_experts * _gpu_expert_bytes(m.store) for m in moes) / (1024**3)
+    caps_1p4 = [m.max_slab_experts for m in moes if m.num_experts <= 8]
+    caps_esc = [m.max_slab_experts for m in moes if m.num_experts > 8]
+    if caps_1p4 and caps_esc:
+        cap_desc = f"1+4: {len(caps_1p4)}L ({caps_1p4[0]}/4) + escaped: {len(caps_esc)}L ({caps_esc[0]}/256) ~{eff_cap_gb:.1f} GB"
+    else:
+        cap_desc = f"{max_per_layer} experts/layer ~{eff_cap_gb:.1f} GB"
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s! "
-        f"(Context: {args.context_length:,} tok | RAM cap: {max_per_layer} experts/layer ~{eff_cap_gb:.1f} GB). "
+        f"(Context: {args.context_length:,} tok | RAM cap: {cap_desc}). "
         f"Commands: /file <path> [prompt], /clear, /stats, /quit.\n"
     )
 
@@ -493,7 +507,7 @@ def main():
                 loaded = sum(m.num_loaded for m in moes)
                 slab_gb = _allocated_slab_gb(loaded)
                 active_gb = mx.get_active_memory() / (1024**3)
-                rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**3)
+                rss = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**3)) if resource is not None else 0.0
                 hist_toks = _estimate_tokens("\n".join(m["content"] for m in history), tokenizer)
                 print(
                     f"[Stats: ctx {hist_toks:,}/{args.context_length:,} tok | "
@@ -594,7 +608,8 @@ def main():
                         if show_progress:
                             print("Model > ", end="", flush=True)
                         t_start = time.perf_counter()
-                        store.reset_stats()
+                        for st in all_stores:
+                            st.reset_stats()
                         for m in moes:
                             m.reset_stats()
                     print(resp.text, end="", flush=True)
@@ -610,7 +625,7 @@ def main():
                     kv_sess.end_turn()
                 _reset_transient()
                 for m in moes:
-                    m.flush_pending_to_slab(max_slab_experts=max_per_layer)
+                    m.flush_pending_to_slab(max_slab_experts=m.max_slab_experts)
                 mx.clear_cache()
 
             reply_text = "".join(reply_chunks)
@@ -623,7 +638,7 @@ def main():
             dt = (time.perf_counter() - t_start) if t_start else 1.0
             n_dec = max(gen - 1, 1)
             tok_s = n_dec / dt
-            ssd_mb = (store.stats.ssd_bytes_read / (1024 * 1024)) / n_dec
+            ssd_mb = (sum(st.stats.ssd_bytes_read for st in all_stores) / (1024 * 1024)) / n_dec
             hits = sum(m.decode_hits for m in moes)
             misses = sum(m.decode_misses for m in moes)
             reuse = hits / max(hits + misses, 1) * 100.0
@@ -639,7 +654,8 @@ def main():
     finally:
         _reset_transient()
         term.close()
-        store.close()
+        for st in all_stores:
+            st.close()
 
 
 if __name__ == "__main__":
