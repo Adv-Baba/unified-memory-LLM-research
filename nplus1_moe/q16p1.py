@@ -346,7 +346,169 @@ _FUSED_16P1_DOWN_HALF16_SRC = r"""
     if (m < M && lane16 == 0) out[m] = half(total);
 """
 
-_K16_BMV = _K16_GU = _K16_GU_SRAM = _K16_DN = _K16_DN_HALF16 = None
+_PREFILL_16P1_GATE_UP_TILED_SRC = r"""
+    const uint T     = x_shape[0];
+    const uint M     = g_masks_shape[0];
+    const uint N_blk = g_masks_shape[1];
+    const uint K     = N_blk * 32;
+
+    const uint simd_lane = thread_index_in_simdgroup;
+    const uint simd_id   = simdgroup_index_in_threadgroup;
+    const uint tg_x      = threadgroup_position_in_grid.x;
+    const uint tg_y      = threadgroup_position_in_grid.y;
+
+    const uint m  = tg_x * 8 + simd_id;
+    const uint t0 = tg_y * 8;
+    if (m >= M || t0 >= T) return;
+
+    const uint t_cnt = (t0 + 8u <= T) ? 8u : (T - t0);
+    const device uint32_t* gm_row  = g_masks + m * N_blk;
+    const device half*     gv_row  = g_vals  + m * N_blk * 16;
+    const device uint32_t* um_row  = u_masks + m * N_blk;
+    const device half*     uv_row  = u_vals  + m * N_blk * 16;
+
+    float acc_g[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_u[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (t_cnt == 8u) {
+        const device half* x0 = x + (t0 + 0u) * K;
+        const device half* x1 = x + (t0 + 1u) * K;
+        const device half* x2 = x + (t0 + 2u) * K;
+        const device half* x3 = x + (t0 + 3u) * K;
+        const device half* x4 = x + (t0 + 4u) * K;
+        const device half* x5 = x + (t0 + 5u) * K;
+        const device half* x6 = x + (t0 + 6u) * K;
+        const device half* x7 = x + (t0 + 7u) * K;
+        for (uint b = simd_lane; b < N_blk; b += 32) {
+            const uint kb = b * 32;
+            uint32_t gm = gm_row[b];
+            const device half* gvp = gv_row + b * 16;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                uint idx = kb + ctz(gm); gm &= (gm - 1u);
+                float w = float(gvp[i]);
+                acc_g[0] = metal::fma(w, float(x0[idx]), acc_g[0]);
+                acc_g[1] = metal::fma(w, float(x1[idx]), acc_g[1]);
+                acc_g[2] = metal::fma(w, float(x2[idx]), acc_g[2]);
+                acc_g[3] = metal::fma(w, float(x3[idx]), acc_g[3]);
+                acc_g[4] = metal::fma(w, float(x4[idx]), acc_g[4]);
+                acc_g[5] = metal::fma(w, float(x5[idx]), acc_g[5]);
+                acc_g[6] = metal::fma(w, float(x6[idx]), acc_g[6]);
+                acc_g[7] = metal::fma(w, float(x7[idx]), acc_g[7]);
+            }
+            uint32_t um = um_row[b];
+            const device half* uvp = uv_row + b * 16;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                uint idx = kb + ctz(um); um &= (um - 1u);
+                float w = float(uvp[i]);
+                acc_u[0] = metal::fma(w, float(x0[idx]), acc_u[0]);
+                acc_u[1] = metal::fma(w, float(x1[idx]), acc_u[1]);
+                acc_u[2] = metal::fma(w, float(x2[idx]), acc_u[2]);
+                acc_u[3] = metal::fma(w, float(x3[idx]), acc_u[3]);
+                acc_u[4] = metal::fma(w, float(x4[idx]), acc_u[4]);
+                acc_u[5] = metal::fma(w, float(x5[idx]), acc_u[5]);
+                acc_u[6] = metal::fma(w, float(x6[idx]), acc_u[6]);
+                acc_u[7] = metal::fma(w, float(x7[idx]), acc_u[7]);
+            }
+        }
+    } else {
+        for (uint b = simd_lane; b < N_blk; b += 32) {
+            const uint kb = b * 32;
+            uint32_t gm = gm_row[b];
+            const device half* gvp = gv_row + b * 16;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                uint idx = kb + ctz(gm); gm &= (gm - 1u);
+                float w = float(gvp[i]);
+                for (uint k = 0; k < t_cnt; ++k) acc_g[k] = metal::fma(w, float(x[(t0 + k) * K + idx]), acc_g[k]);
+            }
+            uint32_t um = um_row[b];
+            const device half* uvp = uv_row + b * 16;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                uint idx = kb + ctz(um); um &= (um - 1u);
+                float w = float(uvp[i]);
+                for (uint k = 0; k < t_cnt; ++k) acc_u[k] = metal::fma(w, float(x[(t0 + k) * K + idx]), acc_u[k]);
+            }
+        }
+    }
+
+    for (uint k = 0; k < t_cnt; ++k) {
+        float g = simd_sum(acc_g[k]);
+        float u = simd_sum(acc_u[k]);
+        if (simd_lane == 0) act[(t0 + k) * M + m] = half((g / (1.0f + metal::exp(-g))) * u);
+    }
+"""
+
+_PREFILL_16P1_DOWN_TILED_SRC = r"""
+    const uint T     = act_shape[0];
+    const uint M     = d_masks_shape[0];
+    const uint N_blk = d_masks_shape[1];
+    const uint K     = N_blk * 32;
+
+    const uint simd_lane = thread_index_in_simdgroup;
+    const uint simd_id   = simdgroup_index_in_threadgroup;
+    const uint tg_x      = threadgroup_position_in_grid.x;
+    const uint tg_y      = threadgroup_position_in_grid.y;
+
+    const uint m  = tg_x * 8 + simd_id;
+    const uint t0 = tg_y * 8;
+    if (m >= M || t0 >= T) return;
+
+    const uint t_cnt = (t0 + 8u <= T) ? 8u : (T - t0);
+    const device uint32_t* dm_row = d_masks + m * N_blk;
+    const device half*     dv_row = d_vals  + m * N_blk * 16;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (t_cnt == 8u) {
+        const device half* a0 = act + (t0 + 0u) * K;
+        const device half* a1 = act + (t0 + 1u) * K;
+        const device half* a2 = act + (t0 + 2u) * K;
+        const device half* a3 = act + (t0 + 3u) * K;
+        const device half* a4 = act + (t0 + 4u) * K;
+        const device half* a5 = act + (t0 + 5u) * K;
+        const device half* a6 = act + (t0 + 6u) * K;
+        const device half* a7 = act + (t0 + 7u) * K;
+        for (uint b = simd_lane; b < N_blk; b += 32) {
+            const uint kb = b * 32;
+            uint32_t dm = dm_row[b];
+            const device half* dvp = dv_row + b * 16;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                uint idx = kb + ctz(dm); dm &= (dm - 1u);
+                float w = float(dvp[i]);
+                acc[0] = metal::fma(w, float(a0[idx]), acc[0]);
+                acc[1] = metal::fma(w, float(a1[idx]), acc[1]);
+                acc[2] = metal::fma(w, float(a2[idx]), acc[2]);
+                acc[3] = metal::fma(w, float(a3[idx]), acc[3]);
+                acc[4] = metal::fma(w, float(a4[idx]), acc[4]);
+                acc[5] = metal::fma(w, float(a5[idx]), acc[5]);
+                acc[6] = metal::fma(w, float(a6[idx]), acc[6]);
+                acc[7] = metal::fma(w, float(a7[idx]), acc[7]);
+            }
+        }
+    } else {
+        for (uint b = simd_lane; b < N_blk; b += 32) {
+            const uint kb = b * 32;
+            uint32_t dm = dm_row[b];
+            const device half* dvp = dv_row + b * 16;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                uint idx = kb + ctz(dm); dm &= (dm - 1u);
+                float w = float(dvp[i]);
+                for (uint k = 0; k < t_cnt; ++k) acc[k] = metal::fma(w, float(act[(t0 + k) * K + idx]), acc[k]);
+            }
+        }
+    }
+
+    for (uint k = 0; k < t_cnt; ++k) {
+        float a = simd_sum(acc[k]);
+        if (simd_lane == 0) out[(t0 + k) * M + m] = half(a);
+    }
+"""
+
+_K16_BMV = _K16_GU = _K16_GU_SRAM = _K16_DN = _K16_DN_HALF16 = _K16_PF_GU = _K16_PF_DN = None
 _METAL_OK: bool | None = None
 
 
@@ -361,7 +523,7 @@ def _metal_available() -> bool:
 
 
 def _get_kernels():
-    global _K16_BMV, _K16_GU, _K16_GU_SRAM, _K16_DN, _K16_DN_HALF16
+    global _K16_BMV, _K16_GU, _K16_GU_SRAM, _K16_DN, _K16_DN_HALF16, _K16_PF_GU, _K16_PF_DN
     if _K16_BMV is None:
         _K16_BMV = mx.fast.metal_kernel(
             name="q16p1_batched_mv",
@@ -398,7 +560,21 @@ def _get_kernels():
             source=_FUSED_16P1_DOWN_HALF16_SRC,
             ensure_row_contiguous=True,
         )
-    return _K16_BMV, _K16_GU, _K16_GU_SRAM, _K16_DN, _K16_DN_HALF16
+        _K16_PF_GU = mx.fast.metal_kernel(
+            name="q16p1_prefill_gu_t8",
+            input_names=["x", "g_masks", "g_vals", "u_masks", "u_vals"],
+            output_names=["act"],
+            source=_PREFILL_16P1_GATE_UP_TILED_SRC,
+            ensure_row_contiguous=True,
+        )
+        _K16_PF_DN = mx.fast.metal_kernel(
+            name="q16p1_prefill_dn_t8",
+            input_names=["act", "d_masks", "d_vals"],
+            output_names=["out"],
+            source=_PREFILL_16P1_DOWN_TILED_SRC,
+            ensure_row_contiguous=True,
+        )
+    return _K16_BMV, _K16_GU, _K16_GU_SRAM, _K16_DN, _K16_DN_HALF16, _K16_PF_GU, _K16_PF_DN
 
 
 # ---------------------------------------------------------------------------
@@ -825,7 +1001,7 @@ def q16p1_batched_matvec(x: mx.array, masks: mx.array, vals: mx.array) -> mx.arr
     """Batched 16+1-bit Metal/CPU matvec for prefill: x (E, K) @ W_16p1^T -> (E, M)."""
     if not _metal_available():
         return q16p1_batched_matvec_cpu(x, masks, vals)
-    bmv, _, _, _, _ = _get_kernels()
+    bmv, _, _, _, _, _, _ = _get_kernels()
     E, M, _ = masks.shape
     return bmv(
         inputs=[x.astype(mx.float16), masks, vals],
@@ -850,7 +1026,7 @@ def q16p1_fused_moe_forward(
     """2-launch zero-copy fused Metal (M1-M6+) or Intel/Snapdragon CPU forward for 16+1-bit (9.0 bpw)."""
     if not _metal_available():
         return q16p1_fused_moe_forward_cpu(x_1d, slot_ids, weights, g_masks, g_vals, u_masks, u_vals, d_masks, d_vals)
-    _, k_gu, k_gu_sram, k_dn, k_dn_h16 = _get_kernels()
+    _, k_gu, k_gu_sram, k_dn, k_dn_h16, _, _ = _get_kernels()
     K = slot_ids.shape[0]
     D_ff = g_masks.shape[1]
     D = d_masks.shape[1]
@@ -892,6 +1068,53 @@ def q16p1_fused_moe_forward(
         output_shapes=[(D,)],
         output_dtypes=[mx.float16],
     )[0]
+
+
+def q16p1_prefill_mlp(
+    x: mx.array,
+    g_masks: mx.array, g_vals: mx.array,
+    u_masks: mx.array, u_vals: mx.array,
+    d_masks: mx.array, d_vals: mx.array,
+) -> mx.array:
+    """Zero-copy BT=8 register-tiled multi-token SwiGLU MLP for single 16+1-bit expert (8x less DRAM!)."""
+    gm = g_masks[0] if g_masks.ndim == 3 else g_masks
+    gv = g_vals[0] if g_vals.ndim == 4 else g_vals
+    um = u_masks[0] if u_masks.ndim == 3 else u_masks
+    uv = u_vals[0] if u_vals.ndim == 4 else u_vals
+    dm = d_masks[0] if d_masks.ndim == 3 else d_masks
+    dv = d_vals[0] if d_vals.ndim == 4 else d_vals
+
+    T = x.shape[0]
+    d_ff = gm.shape[0]
+    D = dm.shape[0]
+    if not _metal_available():
+        mx.eval(x, gm, gv, um, uv, dm, dv)
+        x_np = np.asarray(x.astype(mx.float32))
+        Wg = _dequant_16p1_np(np.asarray(gm), np.asarray(gv))
+        Wu = _dequant_16p1_np(np.asarray(um), np.asarray(uv))
+        Wd = _dequant_16p1_np(np.asarray(dm), np.asarray(dv))
+        g = x_np @ Wg.T
+        u = x_np @ Wu.T
+        act_np = (g / (1.0 + np.exp(-np.clip(g, -40.0, 40.0)))) * u
+        return mx.array(act_np @ Wd.T, dtype=mx.float16)
+
+    _, _, _, _, _, k_pf_gu, k_pf_dn = _get_kernels()
+    t_tiles = (T + 7) // 8
+    (act,) = k_pf_gu(
+        inputs=[x.astype(mx.float16), gm, gv, um, uv],
+        grid=(((d_ff + 7) // 8) * 256, t_tiles, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(T, d_ff)],
+        output_dtypes=[mx.float16],
+    )
+    (out,) = k_pf_dn(
+        inputs=[act, dm, dv],
+        grid=(((D + 7) // 8) * 256, t_tiles, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(T, D)],
+        output_dtypes=[mx.float16],
+    )
+    return out
 
 
 def quantize_16p1bit_sorted(W: np.ndarray, k_active: int = 16) -> tuple[np.ndarray, np.ndarray]:

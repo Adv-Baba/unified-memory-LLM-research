@@ -20,6 +20,7 @@ from nplus1_moe.q4p1 import (
     q4p1_batched_matvec_cpu,
     q4p1_fused_moe_forward,
     q4p1_fused_moe_forward_cpu,
+    q4p1_prefill_mlp,
     quantize_4p1bit_sorted,
 )
 from nplus1_moe.q16p1 import (
@@ -27,6 +28,7 @@ from nplus1_moe.q16p1 import (
     q16p1_batched_matvec_cpu,
     q16p1_fused_moe_forward,
     q16p1_fused_moe_forward_cpu,
+    q16p1_prefill_mlp,
     quantize_16p1bit_sorted,
 )
 
@@ -271,6 +273,31 @@ def main():
     )
     print(f"16+1-bit Batched Matvec Metal vs CPU Parity: rel_err={err16_bmv:.6f} -> PASS")
     assert err16_bmv < 2e-3
+
+    # 5c. Test zero-copy BT=8 tiled prefill MLP kernels (T=1, T=7 partial tile, T=19 multi-tile)
+    for T_pf in (1, 7, 19):
+        x_pf = rng.standard_normal((T_pf, D)).astype(np.float32)
+        g4_pf = x_pf @ Wg4.T
+        y_pf4_ref = ((g4_pf / (1.0 + np.exp(-g4_pf))) * (x_pf @ Wu4.T)) @ Wd4.T
+        y_pf4 = q4p1_prefill_mlp(
+            mx.array(x_pf, dtype=mx.float16),
+            mx.array(gm4), mx.array(gv4), mx.array(gs4),
+            mx.array(um4), mx.array(uv4), mx.array(us4),
+            mx.array(dm4), mx.array(dv4), mx.array(ds4),
+        )
+        g16_pf = x_pf @ _dequant_16p1(gm16, gv16).T
+        y_pf16_ref = ((g16_pf / (1.0 + np.exp(-g16_pf))) * (x_pf @ _dequant_16p1(um16, uv16).T)) @ _dequant_16p1(dm16, dv16).T
+        y_pf16 = q16p1_prefill_mlp(
+            mx.array(x_pf, dtype=mx.float16),
+            mx.array(gm16), mx.array(gv16),
+            mx.array(um16), mx.array(uv16),
+            mx.array(dm16), mx.array(dv16),
+        )
+        mx.eval(y_pf4, y_pf16)
+        e4 = float(np.linalg.norm(np.asarray(y_pf4, dtype=np.float32) - y_pf4_ref) / (np.linalg.norm(y_pf4_ref) + 1e-9))
+        e16 = float(np.linalg.norm(np.asarray(y_pf16, dtype=np.float32) - y_pf16_ref) / (np.linalg.norm(y_pf16_ref) + 1e-9))
+        print(f"Prefill BT=8 Tiled MLP Parity (T={T_pf:2d}): 4p1={e4:.6f}, 16p1={e16:.6f} -> PASS")
+        assert e4 < 2e-3 and e16 < 2e-3
 
     # 6. Hardware auto-tuner profile detection (M1-M4, Intel & Snapdragon)
     from unittest import mock

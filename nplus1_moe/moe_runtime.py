@@ -33,8 +33,8 @@ from mlx_lm.tokenizer_utils import load as load_tokenizer
 from mlx_lm.utils import _get_classes
 
 from .q2p1 import Q2P1SSDStore, q2p1_batched_matvec, q2p1_fused_moe_forward
-from .q4p1 import Q4P1SSDStore, q4p1_batched_matvec, q4p1_fused_moe_forward
-from .q16p1 import Q16P1SSDStore, q16p1_batched_matvec, q16p1_fused_moe_forward
+from .q4p1 import Q4P1SSDStore, q4p1_batched_matvec, q4p1_fused_moe_forward, q4p1_prefill_mlp
+from .q16p1 import Q16P1SSDStore, q16p1_batched_matvec, q16p1_fused_moe_forward, q16p1_prefill_mlp
 from .ssd_ple import attach_ssd_ple, load_dense_with_ssd_ple, load_gguf_ple_store, load_vision_weights_from_safetensors
 
 
@@ -1194,7 +1194,8 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
         if to_cache_eids:
             self._insert_np_batch_into_slab(to_cache_eids, to_cache_res)
-        mx.clear_cache()
+        if cold_eids:
+            mx.clear_cache()
 
         return y_acc.astype(orig_dtype)
 
@@ -1330,7 +1331,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         return (y_routed.reshape(1, 1, D) + k_f32).astype(x.dtype)
 
     def _run_1plus4_coord_prefill(self, routed_x: mx.array, k_routed: mx.array) -> mx.array:
-        """Batched prefill 1+4 coordinated adaptive (1..4) interlinked iterative loop."""
+        """Batched prefill 1+4 coordinated adaptive (1..4) interlinked iterative loop (zero-copy tiled)."""
         B, L_r, D = routed_x.shape
         T = B * L_r
         P = self.num_experts
@@ -1341,6 +1342,11 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         active_mask: mx.array | None = None
         all_idx = mx.broadcast_to(self._all_pillar_idx[None, :], (T, P))
 
+        # Ensure all compact 1+4 pillars are resident once -> zero Python token-grouping overhead in loops!
+        if P <= 8 and (self._slabs is None or len(self.eid_to_slot) < P):
+            self._ensure_loaded(list(range(P)), into_slab=True)
+        all_resident = self._slabs is not None and len(self.eid_to_slot) >= P
+
         for r in range(self.max_loops):
             logits = self.gate(x_cur + k_f32)
             probs, conf = self._route_coord_probs(logits)
@@ -1348,9 +1354,51 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
             if r > 0:
                 assert active_mask is not None
                 w_linked = mx.where(active_mask[..., None], w_linked, mx.array(0.0, dtype=mx.float32))
-            y_step = self.forward_routed(
-                x_cur.reshape(T, D), all_idx, w_linked.reshape(T, P)
-            ).reshape(B, L_r, D).astype(mx.float32)
+
+            if all_resident:
+                x_flat_f16 = x_cur.reshape(T, D).astype(mx.float16)
+                w_flat = w_linked.reshape(T, P)
+                if r > 0:
+                    assert active_mask is not None
+                    act_flat = active_mask.reshape(T)
+                    mx.eval(act_flat)
+                    act_idx_np = np.flatnonzero(np.asarray(act_flat))
+                    if act_idx_np.size == 0:
+                        break
+                    if act_idx_np.size < T:
+                        act_idx_mx = mx.array(act_idx_np.astype(np.int32), dtype=mx.int32)
+                        x_sub = x_flat_f16[act_idx_mx]
+                        w_sub = w_flat[act_idx_mx]
+                        y_sub = mx.zeros((act_idx_np.size, D), dtype=mx.float32)
+                        for p in range(P):
+                            s = self.eid_to_slot[p]
+                            tup_b = tuple(t[s : s + 1] for t in self._slabs)
+                            yp = self._prefill_expert(x_sub, int(act_idx_np.size), tup_b)
+                            y_sub = y_sub + yp.astype(mx.float32) * w_sub[:, p : p + 1]
+                        y_step_flat = mx.zeros((T, D), dtype=mx.float32)
+                        y_step_flat = y_step_flat.at[act_idx_mx].add(y_sub)
+                        y_step = y_step_flat.reshape(B, L_r, D)
+                    else:
+                        y_step_flat = mx.zeros((T, D), dtype=mx.float32)
+                        for p in range(P):
+                            s = self.eid_to_slot[p]
+                            tup_b = tuple(t[s : s + 1] for t in self._slabs)
+                            yp = self._prefill_expert(x_flat_f16, T, tup_b)
+                            y_step_flat = y_step_flat + yp.astype(mx.float32) * w_flat[:, p : p + 1]
+                        y_step = y_step_flat.reshape(B, L_r, D)
+                else:
+                    y_step_flat = mx.zeros((T, D), dtype=mx.float32)
+                    for p in range(P):
+                        s = self.eid_to_slot[p]
+                        tup_b = tuple(t[s : s + 1] for t in self._slabs)
+                        yp = self._prefill_expert(x_flat_f16, T, tup_b)
+                        y_step_flat = y_step_flat + yp.astype(mx.float32) * w_flat[:, p : p + 1]
+                    y_step = y_step_flat.reshape(B, L_r, D)
+            else:
+                y_step = self.forward_routed(
+                    x_cur.reshape(T, D), all_idx, w_linked.reshape(T, P)
+                ).reshape(B, L_r, D).astype(mx.float32)
+
             step_gain = self._loop_scales_py[r]
             y_delta = step_gain * y_step
             if r == 0:
@@ -1465,6 +1513,10 @@ class FastSlab4P1MoE(FastSlab2P1MoE):
     def _bmv_call(self, x_sel, m, v, s):
         return q4p1_batched_matvec(x_sel, m, v, s)
 
+    def _prefill_expert(self, x_sel, n_sel: int, tup_b):
+        gm, gv, gs, um, uv, us, dm, dv, ds = tup_b
+        return q4p1_prefill_mlp(x_sel, gm, gv, gs, um, uv, us, dm, dv, ds)
+
 
 class _SynthesizedSharedExpert(nn.Module):
     """SwiGLU +1 Knowledge Pillar attached when a base MoE architecture has no native `shared_expert`."""
@@ -1529,9 +1581,7 @@ class FastSlab16P1MoE(FastSlab2P1MoE):
 
     def _prefill_expert(self, x_sel, n_sel: int, tup_b):
         gm, gv, um, uv, dm, dv = tup_b
-        g = q16p1_batched_matvec(x_sel, mx.broadcast_to(gm, (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv, (n_sel,) + gv.shape[1:]))
-        u = q16p1_batched_matvec(x_sel, mx.broadcast_to(um, (n_sel,) + um.shape[1:]), mx.broadcast_to(uv, (n_sel,) + uv.shape[1:]))
-        return q16p1_batched_matvec(nn.silu(g) * u, mx.broadcast_to(dm, (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv, (n_sel,) + dv.shape[1:]))
+        return q16p1_prefill_mlp(x_sel, gm, gv, um, uv, dm, dv)
 
 
 # ---------------------------------------------------------------------------
