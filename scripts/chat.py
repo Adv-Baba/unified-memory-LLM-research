@@ -485,7 +485,6 @@ def main():
 
     if not args.no_mcp:
         mcp_store = StaticKnowledgeStore(args.mcp_db)
-        mcp_store.seed_defaults()
         mcp_bridge = LiveInferenceBridge(
             base_url=args.mcp_live_url,
             model=Path(args.model_dir).name,
@@ -496,7 +495,7 @@ def main():
         st_info = mcp_store.stats()
         print(
             f"[Knowledge-MCP] Active on {mcp_url} "
-            f"(SQLite FTS5: {st_info['total_entries']} entries | 6 tools | bridge: {mcp_bridge.mode} | 0.00 GB RAM)\n"
+            f"(DB: {st_info['total_entries']} user entries | 6 tools | bridge: {mcp_bridge.mode} | 0.00 GB RAM)\n"
         )
     else:
         print()

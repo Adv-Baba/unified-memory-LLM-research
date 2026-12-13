@@ -61,11 +61,9 @@ def main() -> None:
     )
     parser.add_argument("--live-model", default=os.environ.get("NPLUS1_LIVE_MODEL", "local"), help="Model name for live server")
     parser.add_argument("--api-key", default=os.environ.get("NPLUS1_LIVE_API_KEY", "local"), help="Bearer token for live server")
-    parser.add_argument("--no-seed", action="store_true", help="Do not seed default static multilingual/architecture entries")
     args = parser.parse_args()
 
     store = StaticKnowledgeStore(args.db)
-    seeded = 0 if args.no_seed else store.seed_defaults()
     bridge = LiveInferenceBridge(base_url=args.live_server_url, model=args.live_model, api_key=args.api_key)
     mcp = KnowledgePillarMCPServer(store=store, bridge=bridge)
 
@@ -81,11 +79,8 @@ def main() -> None:
     print(
         f"[Knowledge Pillar MCP] Listening on http://{args.host}:{args.port}{norm_path} "
         f"(health: http://{args.host}:{args.port}/health)\n"
-        f"  Static DB   : {store.db_path} ({store.stats()['total_entries']} entries"
-        + (f", seeded {seeded}" if seeded else "")
-        + ")\n"
-        f"  Live Server : {args.live_server_url or '(static-only; pass --live-server-url http://127.0.0.1:8000/v1)'}\n"
-        f"  Apple Setup : Plugin Hub -> Add MCP -> transport=http, url=http://{args.host}:{args.port}{norm_path}",
+        f"  Knowledge DB: {store.db_path} ({store.stats()['total_entries']} entries)\n"
+        f"  Live Server : {args.live_server_url or '(none; pass --live-server-url http://127.0.0.1:8000/v1)'}",
         flush=True,
     )
     try:
