@@ -42,6 +42,8 @@ This repository combines two co-designed architectural patterns:
 | **`4+1` Escaped 256e (`D=2048, d_ff=512, top_k=8`)** | `76.7 µs` | **`58.5 µs`** (16-lane Half16, 100% SIMD occ.) | **`1.31×`** |
 | **`4+1` `1+4` Pillar (`D=2048, d_ff=2048, 1 active + 3 zero-wt`)** | `60.2 µs` | **`41.8 µs`** (`x_sh` SRAM + uniform 0-wt skip) | **`1.44×`** |
 | **`16+1` `1+4` Pillar (`D=2048, d_ff=2048, 4 active FP16`)** | `178.4 µs` | **`165.3 µs`** (`x_sh` SRAM + `half4` loads) | **`1.08×`** |
+| **Zero-Copy `BT=8` Tiled Prefill (`135 tok` warm slab, `4 GB` cap)** | `2,881.8 ms` (`46.8 t/s`) | **`797.5 ms` (`169.3 tok/s`)** | **`3.61×`** |
+| **Zero-Copy `BT=8` Tiled Prefill (`512 tok` warm slab, `4 GB` cap)** | `12,070.9 ms` (`42.4 t/s`) | **`2,616.3 ms` (`195.7 tok/s`)** | **`4.62×`** |
 
 ### 3. Universal `--auto-tune` Hardware Profiles (`detect_hardware_profile()`)
 
@@ -172,6 +174,7 @@ pip install --no-deps mlx-vlm
 python3 scripts/test_kernels.py             # 2+1, 4+1, 16+1 Metal + Intel/Snapdragon C99 + NumPy + M1-M6+ auto-tuner
 python3 scripts/test_pillar_compressor.py   # 10/10 1+4 coordinated interlinked loop, STE, closed-loop & streaming save
 python3 scripts/test_knowledge_pillar.py    # +1 Knowledge Pillar anchor & synthesis tests
+python3 scripts/test_knowledge_mcp.py       # Live +1 Knowledge Pillar MCP server (HTTP + stdio + FTS5)
 python3 scripts/test_kv_session.py          # Persistent SSD KV session cache tests
 python3 scripts/test_3p1.py                 # 3+1 Dynamic-LSB & Dynamic Layer Skip
 python3 scripts/test_16p1.py                # 16+1-bit lossless FP16 Metal & SSD store
@@ -300,7 +303,25 @@ python3 scripts/serve.py \
 
 Available endpoints: `GET /health`, `GET /stats`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (`"stream": true` supported).
 
-### Option 3: Tt aiStudio Python Backend (`backend/`)
+### Option 3: Live `+1` Knowledge Pillar MCP Server (`scripts/knowledge_mcp_server.py`)
+
+Keep the on-device `1+4` Brahma model compact (`3.98 GB` slab, `25–36 tok/s`) while offloading static multilingual translation (e.g. French), glossaries, and domain knowledge to a zero-dependency **MCP JSON-RPC 2.0 server** (SQLite FTS5 static store + live OpenAI-compatible inference bridge with strict `system`/`user` role isolation):
+
+```bash
+# 1. (Optional) Start live reference inference server on :8000
+python3 scripts/serve.py \
+  --model-dir ./models/convert/qwen4-35b-a3b-gguf-4p1 \
+  --bits 4p1 --auto-tune --max-um-gb 4 --port 8000
+
+# 2. Start the Live +1 Knowledge Pillar MCP Server (Streamable HTTP on :8765/mcp; also supports --transport stdio)
+python3 scripts/knowledge_mcp_server.py \
+  --transport http --host 127.0.0.1 --port 8765 \
+  --live-server-url http://127.0.0.1:8000/v1
+```
+
+Exposes 6 MCP tools (`knowledge_translate`, `knowledge_lookup`, `knowledge_upsert`, `knowledge_delete`, `knowledge_ask`, `knowledge_status`). Connect from any MCP client (`backend/` via `POST /api/mcp` or any Streamable HTTP / stdio MCP client) using URL `http://127.0.0.1:8765/mcp` (and set policy to `allow`).
+
+### Option 4: Tt aiStudio Python Backend (`backend/`)
 
 FastAPI service on `NPlus1Engine` sharing one warm expert slab across chat sessions, OpenAI-compatible endpoints, custom APIs, plugins/MCP tools, automations, and multi-agent projects:
 
@@ -324,6 +345,7 @@ unified-memory-LLM-research/
 │   ├── q4p1.py                # 4+1-bit (3.0 bpw) Metal SRAM/Half16 + Intel/Snapdragon C99/NumPy kernels
 │   ├── q16p1.py               # 16+1-bit (9.0 bpw FP16) Metal SRAM/Half16 + Intel/Snapdragon C99/NumPy kernels
 │   ├── knowledge_pillar.py    # +1 Knowledge Pillar extraction & synthesis (keep_shared / centroid / residual)
+│   ├── knowledge_mcp.py       # Live +1 Knowledge Pillar MCP Server (SQLite FTS5 + live bridge, HTTP & stdio)
 │   ├── pillar_compressor.py   # 256 -> 1+4 coordinated interlinked compressor, closed-loop STE, 64MB streaming save
 │   ├── kv_session.py          # Persistent SSD KV cache & multi-turn session manager
 │   ├── ssd_ple.py             # Zero-RAM CPU-hash SSD-PLE streamer (40.96 GB BF16 & 11.52 GB IQ4_NL GGUF)
@@ -335,6 +357,7 @@ unified-memory-LLM-research/
 ├── scripts/
 │   ├── convert.py             # One-time GGUF / Safetensors -> N+1-bit converter (outputs to models/convert/)
 │   ├── build_knowledge_pillar.py # Build/inspect standalone +1 Knowledge Pillar
+│   ├── knowledge_mcp_server.py   # Live +1 Knowledge Pillar MCP Server CLI (Streamable HTTP + stdio, stdlib-only)
 │   ├── compress_4plus1.py     # Compress 256e MoE -> 1+4 coordinated interlinked pillar checkpoint (4p1/16p1)
 │   ├── prepare_deepseek4.py   # 4-bit dense quantizer + tokenizer fetcher for GGUF DeepSeek-V4
 │   ├── chat.py                # Interactive CLI (--auto-tune, --loop-threshold, --coord-top-p, --session)
@@ -343,6 +366,7 @@ unified-memory-LLM-research/
 │   ├── test_kernels.py        # 2+1, 4+1, 16+1 Metal + Intel/Snapdragon CPU + M1-M6+ HardwareProfile tests
 │   ├── test_pillar_compressor.py # 10/10 1+4 coordinated loop, STE, closed-loop & streaming patcher tests
 │   ├── test_knowledge_pillar.py  # +1 Knowledge Pillar unit tests
+│   ├── test_knowledge_mcp.py     # Knowledge Pillar MCP server end-to-end tests (HTTP + stdio)
 │   ├── test_kv_session.py     # Persistent KV session cache tests
 │   └── test_3p1.py / test_16p1.py / test_gguf.py / test_api.py / test_mmproj.py
 ├── backend/                   # Tt aiStudio FastAPI backend (chat, OpenAI API, plugins/MCP, agents)

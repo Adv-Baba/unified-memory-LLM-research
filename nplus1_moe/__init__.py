@@ -53,6 +53,12 @@ from .converters import (
     create_converter,
     resolve_convert_out_dir,
 )
+from .knowledge_mcp import (
+    DEFAULT_KNOWLEDGE_DB,
+    KnowledgePillarMCPServer,
+    LiveInferenceBridge,
+    StaticKnowledgeStore,
+)
 from .knowledge_pillar import (
     DEFAULT_GENERAL_CALIBRATION_PROMPTS,
     CalibrationCentroidStrategy,
@@ -135,6 +141,10 @@ __all__ = [
     "SafetensorsModelConverter",
     "create_converter",
     "resolve_convert_out_dir",
+    "DEFAULT_KNOWLEDGE_DB",
+    "KnowledgePillarMCPServer",
+    "LiveInferenceBridge",
+    "StaticKnowledgeStore",
     "DEFAULT_GENERAL_CALIBRATION_PROMPTS",
     "KnowledgePillarConfig",
     "LayerPillarMetadata",
