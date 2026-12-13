@@ -140,17 +140,18 @@ During inference, the Metal GPU (`ctz(mask)`), Intel CPU (`TZCNT`), and Snapdrag
 
 ---
 
-### 3. `4+1`-Bit GGUF + Zero-RAM `IQ4_NL` SSD-PLE (`unsloth/Qwen4-35B-A3B-GGUF`, `3.0 bpw`, `12.4 GB` Metal)
+### 3. Brahma `4+1`-Bit GGUF + `1+4` Coordinated Interlinked + Zero-RAM `IQ4_NL` SSD-PLE (`13 GB` Disk, `9.4 GB` Metal / `4 GB` Cap)
 
-![Qwen4-35B-A3B 4+1-bit GGUF + 8-bit Dense + 32K Context Live Session](docs/qwen4_35b_4p1_gguf_live.jpg)
+![Qwen4-35B-A3B Brahma 4+1-bit GGUF + 1+4 Coordinated Interlinked + Zero-RAM IQ4_NL SSD-PLE Live Session](docs/brahma_4p1_gguf_1plus4_live.png)
 
-*Live 3,616-token single-file Three.js 3D crystal cavern + reflective water pool generation (`36.9 tok/s | 100.0% reuse | 0.7 MB/tok SSD | 9.61 GB slab / 12.43 GB Metal`).*
+*Live verified `1+4` Brahma session (`qwen4-35b-4p1-1plus4-14L`, built from `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M`): `32.6 tok/s` across 2,048 tokens (`100.0%` reuse, `0.00 MB/tok` SSD, `7.28 GB` slab / `9.44 GB` Metal) and `24.9 tok/s` under a hard `4 GB` slab cap (`130/256` escaped experts, `99.9%` reuse, `408` & `$0.05` PASS).*
 
-| Metric | Measured Result (Apple M3 Max 48 GB) |
+| Metric | Measured Result (`qwen4-35b-4p1-1plus4-14L`, Apple M3 Max 48 GB) |
 | :--- | :--- |
-| **Source Model & Conversion** | `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_M`) → `models/convert/qwen4-35b-a3b-gguf-4p1` in `175.6 s` |
+| **Source Model & Checkpoint Size** | `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_M`) → `models/convert/qwen4-35b-4p1-1plus4-14L` (**`13 GB`** total on disk) |
 | **PLE N-Gram Tables (`11.52 GB` `IQ4_NL` GGUF)** | **`0.00 GB` RAM** (streamed directly via `SSDGGUFNgramStore`; `0.9974` cosine parity vs BF16) |
-| **Decode Speed (`--dense-bits 8` / `4`)** | **`36.9 – 40.1 tok/s`** (`q8`, `12.4 GB` Metal) / **`44.5 tok/s`** (`q4`, `11.3 GB` Metal) |
+| **Decode Speed (`--auto-tune`, `dense=8b` / `4b`)** | **`32.6 tok/s`** (`q8`, 2,048 tok, `100.0%` reuse) / **`36.3 tok/s`** (`q4`, 1,024 tok, `1.61 GB` dense) |
+| **Hard 4 GB Cap (`--max-um-gb 4`)** | **`24.9 tok/s`** (`99.9%` reuse, `3.98 GB` slab / `7.30 GB` Metal, `4/4` quality PASS) |
 
 ---
 
@@ -350,7 +351,7 @@ unified-memory-LLM-research/
 │   ├── brahma_1plus4_benchmarks.png    # Live verified 4+1, 16+1 & 4 GB hard cap benchmark showcase
 │   ├── benchmark_showcase.png          # Multi-model MoE scorecard & 3+1 Vision-Language proof
 │   ├── qwen4_35b_16p1_32k_live.png     # Qwen4-35B 16+1 FP16 + 32K context live terminal session
-│   └── qwen4_35b_4p1_gguf_live.jpg     # Qwen4-35B 4+1 GGUF + IQ4_NL SSD-PLE live session
+│   └── brahma_4p1_gguf_1plus4_live.png # Qwen4-35B Brahma 4+1 GGUF + 1+4 + IQ4_NL SSD-PLE & 4 GB cap session
 ├── pyproject.toml
 ├── requirements.txt
 ├── LICENSE                    # MIT License
