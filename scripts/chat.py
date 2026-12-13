@@ -35,6 +35,12 @@ from mlx_lm.generate import stream_generate
 
 from nplus1_moe.moe_runtime import DEFAULT_MAX_UM_GB, DEFAULT_PREFILL_STEP_SIZE, detect_hardware_profile
 from nplus1_moe import configure_dynamic_slab, load_nplus1_model
+from nplus1_moe.knowledge_mcp import (
+    DEFAULT_KNOWLEDGE_DB,
+    KnowledgePillarMCPServer,
+    LiveInferenceBridge,
+    StaticKnowledgeStore,
+)
 from nplus1_moe.kv_session import DEFAULT_KV_CACHE_DIR, SessionKVCache, model_fingerprint, session_file
 from nplus1_moe.moe_runtime import _gpu_expert_bytes
 
@@ -351,6 +357,10 @@ def main():
         help="Auto-select dense_bits, kv_bits, max_um_gb, cache flush, and 1+4 loop thresholds for Apple Silicon (M1-M6+), Intel, or Snapdragon",
     )
     parser.add_argument("--max-history-tokens", type=int, default=None, help="History token budget (default: context_length - max_tokens)")
+    parser.add_argument("--no-mcp", action="store_true", help="Disable embedded +1 Knowledge Pillar MCP server")
+    parser.add_argument("--mcp-port", type=int, default=8765, help="Port for embedded +1 Knowledge Pillar MCP server (default: 8765)")
+    parser.add_argument("--mcp-db", default=str(DEFAULT_KNOWLEDGE_DB), help="SQLite FTS5 static knowledge DB path")
+    parser.add_argument("--mcp-live-url", default=None, help="Optional external live OpenAI server URL for Knowledge MCP (defaults to embedded model)")
     parser.add_argument("--system", default="You are a helpful, concise AI assistant.")
     args = parser.parse_args()
 
@@ -423,8 +433,73 @@ def main():
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s! "
         f"(Context: {args.context_length:,} tok | RAM cap: {cap_desc}). "
-        f"Commands: /file <path> [prompt], /clear, /stats, /quit.\n"
+        f"Commands: /file <path> [prompt], /translate <lang> <text>, /know <key>=<val>, /mcp, /clear, /stats, /quit."
     )
+
+    # Embedded +1 Knowledge Pillar MCP Server (auto-started in-process, logs live in chat!)
+    mcp_store: StaticKnowledgeStore | None = None
+    mcp_server: KnowledgePillarMCPServer | None = None
+    mcp_httpd = None
+    mcp_url: str | None = None
+    _model_lock = __import__("threading").Lock()
+
+    def _embedded_mcp_chat(sys_prompt: str, user_txt: str, max_toks: int, temp: float) -> str:
+        msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_txt}]
+        ptxt = (
+            tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            if getattr(tokenizer, "chat_template", None)
+            else f"system: {sys_prompt}\nuser: {user_txt}\nassistant: "
+        )
+        kw: dict = {"prompt": ptxt, "max_tokens": int(max_toks), "prefill_step_size": args.prefill_step_size}
+        if temp > 0.0:
+            from mlx_lm.sample_utils import make_sampler
+            kw["sampler"] = make_sampler(temp=float(temp))
+        chunks: list[str] = []
+        with _model_lock:
+            try:
+                for r in stream_generate(model, tokenizer, **kw):
+                    chunks.append(r.text)
+            finally:
+                _reset_transient()
+                mx.clear_cache()
+        return "".join(chunks)
+
+    def _log_mcp_event(ev: dict) -> None:
+        tname = ev.get("tool", "?")
+        ms = ev.get("ms", 0.0)
+        if not ev.get("ok"):
+            print(f"[Knowledge-MCP] {tname} ERROR ({ms:.1f} ms): {ev.get('error')}", flush=True)
+            return
+        res = ev.get("result") or {}
+        if tname == "knowledge_lookup":
+            summary = f"{res.get('count', 0)} hit(s)"
+        elif tname == "knowledge_translate":
+            summary = f"lang={res.get('target_lang')} | src={res.get('source')}"
+        elif tname == "knowledge_upsert":
+            summary = f"saved key='{res.get('key')}'"
+        elif tname == "knowledge_delete":
+            summary = f"deleted={res.get('ok')} key='{res.get('key')}'"
+        else:
+            summary = f"src={res.get('source', 'ok')}"
+        print(f"[Knowledge-MCP] {tname} -> {summary} ({ms:.1f} ms)", flush=True)
+
+    if not args.no_mcp:
+        mcp_store = StaticKnowledgeStore(args.mcp_db)
+        mcp_store.seed_defaults()
+        mcp_bridge = LiveInferenceBridge(
+            base_url=args.mcp_live_url,
+            model=Path(args.model_dir).name,
+            local_chat_fn=None if args.mcp_live_url else _embedded_mcp_chat,
+        )
+        mcp_server = KnowledgePillarMCPServer(store=mcp_store, bridge=mcp_bridge, on_event=_log_mcp_event)
+        mcp_httpd, _mcp_thr, mcp_url = mcp_server.start_embedded_http(host="127.0.0.1", port=args.mcp_port, path="/mcp")
+        st_info = mcp_store.stats()
+        print(
+            f"[Knowledge-MCP] Active on {mcp_url} "
+            f"(SQLite FTS5: {st_info['total_entries']} entries | 6 tools | bridge: {mcp_bridge.mode} | 0.00 GB RAM)\n"
+        )
+    else:
+        print()
 
     def _reset_transient() -> None:
         ctrl = getattr(model, "_zero_sync_ctrl", None)
@@ -503,6 +578,49 @@ def main():
                 question = parts[1].strip() if len(parts) > 1 else "Summarize this document accurately."
                 user_input = f"Document ({fpath.name}):\n```\n{file_text}\n```\n\n{question}"
                 print(f"[Loaded {fpath.name}: ~{_estimate_tokens(file_text, tokenizer):,} tokens]")
+            if user_input.lower() == "/mcp":
+                if mcp_server is None or mcp_store is None:
+                    print("[Knowledge-MCP] Disabled (--no-mcp).\n")
+                else:
+                    st_info = mcp_store.stats()
+                    print(
+                        f"[Knowledge-MCP] Endpoint: {mcp_url} | Entries: {st_info['total_entries']} | "
+                        f"Bridge: {mcp_server.bridge.mode} | Recent calls: {len(mcp_server.event_log)}"
+                    )
+                    for ev in mcp_server.event_log[-5:]:
+                        print(f"  - {ev.get('tool')} ({ev.get('ms')} ms, ok={ev.get('ok')})")
+                    print()
+                continue
+            if user_input.lower().startswith("/know "):
+                if mcp_server is None:
+                    print("[Knowledge-MCP] Disabled (--no-mcp).\n")
+                    continue
+                body_str = user_input[6:].strip()
+                if "=" not in body_str:
+                    print("[Usage: /know <key> = <content>  e.g. /know exact:french:hello = Bonjour]\n")
+                    continue
+                k_part, v_part = body_str.split("=", 1)
+                dom = "translation" if k_part.strip().startswith(("exact:", "glossary:")) else "general"
+                mcp_server.handle_rpc(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "knowledge_upsert", "arguments": {"key": k_part.strip(), "content": v_part.strip(), "domain": dom}}}
+                )
+                print()
+                continue
+            if user_input.lower().startswith("/translate "):
+                if mcp_server is None:
+                    print("[Knowledge-MCP] Disabled (--no-mcp).\n")
+                    continue
+                parts = user_input[11:].strip().split(None, 1)
+                if len(parts) < 2:
+                    print("[Usage: /translate <target_lang> <text>  e.g. /translate French Hello world]\n")
+                    continue
+                t_lang, t_text = parts[0], parts[1]
+                rpc_res = mcp_server.handle_rpc(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "knowledge_translate", "arguments": {"target_lang": t_lang, "text": t_text}}}
+                )
+                payload = (rpc_res or {}).get("result", {}).get("structuredContent", {})
+                print(f"Model ({t_lang}) > {payload.get('translation') or payload}\n")
+                continue
             if user_input.lower() == "/stats":
                 loaded = sum(m.num_loaded for m in moes)
                 slab_gb = _allocated_slab_gb(loaded)
@@ -603,20 +721,21 @@ def main():
             t_start = None
             cancelled = False
             try:
-                for resp in stream_generate(model, tokenizer, **gen_kwargs):
-                    if t_start is None:
-                        if show_progress:
-                            print("Model > ", end="", flush=True)
-                        t_start = time.perf_counter()
-                        for st in all_stores:
-                            st.reset_stats()
-                        for m in moes:
-                            m.reset_stats()
-                    print(resp.text, end="", flush=True)
-                    reply_chunks.append(resp.text)
-                    gen += 1
-                    if args.cache_flush_interval > 0 and (gen % args.cache_flush_interval) == 0:
-                        mx.clear_cache()
+                with _model_lock:
+                    for resp in stream_generate(model, tokenizer, **gen_kwargs):
+                        if t_start is None:
+                            if show_progress:
+                                print("Model > ", end="", flush=True)
+                            t_start = time.perf_counter()
+                            for st in all_stores:
+                                st.reset_stats()
+                            for m in moes:
+                                m.reset_stats()
+                        print(resp.text, end="", flush=True)
+                        reply_chunks.append(resp.text)
+                        gen += 1
+                        if args.cache_flush_interval > 0 and (gen % args.cache_flush_interval) == 0:
+                            mx.clear_cache()
             except KeyboardInterrupt:
                 cancelled = True
                 print("\n[Generation cancelled]")
@@ -653,6 +772,11 @@ def main():
             )
     finally:
         _reset_transient()
+        if mcp_httpd is not None:
+            mcp_httpd.shutdown()
+            mcp_httpd.server_close()
+        if mcp_store is not None:
+            mcp_store.close()
         term.close()
         for st in all_stores:
             st.close()

@@ -21,10 +21,10 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_KNOWLEDGE_DB = Path.home() / ".tt-aistudio" / "knowledge_pillar.db"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
@@ -264,16 +264,25 @@ class StaticKnowledgeStore:
 
 @dataclass
 class LiveInferenceBridge:
-    """Connects Knowledge Pillar MCP tools to a live OpenAI-compatible server (e.g. scripts/serve.py)."""
+    """Connects Knowledge Pillar MCP tools to a live OpenAI-compatible server OR an in-process model."""
 
     base_url: str | None = None
     model: str = "local"
     api_key: str = "local"
     timeout_s: float = 60.0
+    local_chat_fn: Callable[[str, str, int, float], str] | None = field(default=None, repr=False)
 
     @property
     def configured(self) -> bool:
-        return bool(self.base_url and self.base_url.strip())
+        return bool(self.local_chat_fn is not None or (self.base_url and self.base_url.strip()))
+
+    @property
+    def mode(self) -> str:
+        if self.base_url and self.base_url.strip():
+            return "http"
+        if self.local_chat_fn is not None:
+            return "embedded-live"
+        return "static-only"
 
     def _chat_url(self) -> str:
         assert self.base_url
@@ -294,8 +303,10 @@ class LiveInferenceBridge:
         return f"{b}/v1/models"
 
     def health(self) -> dict[str, Any]:
+        if self.local_chat_fn is not None and not (self.base_url and self.base_url.strip()):
+            return {"configured": True, "reachable": True, "mode": "embedded-live", "url": None, "models": [self.model]}
         if not self.configured:
-            return {"configured": False, "reachable": False, "url": None}
+            return {"configured": False, "reachable": False, "mode": "static-only", "url": None}
         url = self._models_url()
         req = urllib.request.Request(
             url,
@@ -318,6 +329,9 @@ class LiveInferenceBridge:
         max_tokens: int = 512,
         temperature: float = 0.0,
     ) -> str:
+        if not (self.base_url and self.base_url.strip()) and self.local_chat_fn is not None:
+            raw = self.local_chat_fn(system_prompt, user_text, int(max_tokens), float(temperature))
+            return strip_thinking(str(raw))
         if not self.configured:
             raise RuntimeError("No live inference server configured (--live-server-url).")
         payload = json.dumps(
@@ -363,10 +377,25 @@ class KnowledgePillarMCPServer:
         self,
         store: StaticKnowledgeStore,
         bridge: LiveInferenceBridge | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.store = store
         self.bridge = bridge or LiveInferenceBridge()
+        self.on_event = on_event
+        self.event_log: list[dict[str, Any]] = []
+        self._event_lock = threading.Lock()
         self._session_id = f"kp-{uuid.uuid4().hex[:16]}"
+
+    def _emit_event(self, event: dict[str, Any]) -> None:
+        with self._event_lock:
+            self.event_log.append(event)
+            if len(self.event_log) > 100:
+                self.event_log = self.event_log[-100:]
+        if self.on_event is not None:
+            try:
+                self.on_event(event)
+            except Exception:
+                pass
 
     def tool_definitions(self) -> list[dict[str, Any]]:
         return [
@@ -597,8 +626,11 @@ class KnowledgePillarMCPServer:
         if method == "tools/call":
             tname = str(params.get("name", ""))
             targs = params.get("arguments") or {}
+            t0 = time.perf_counter()
             try:
                 payload = self._call_tool(tname, targs)
+                dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._emit_event({"tool": tname, "args": targs, "ok": True, "ms": dt_ms, "result": payload})
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -609,8 +641,12 @@ class KnowledgePillarMCPServer:
                     },
                 }
             except KeyError as exc:
+                dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._emit_event({"tool": tname, "args": targs, "ok": False, "ms": dt_ms, "error": str(exc)})
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}
             except Exception as exc:
+                dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._emit_event({"tool": tname, "args": targs, "ok": False, "ms": dt_ms, "error": str(exc)})
                 err_payload = {"error": str(exc)}
                 return {
                     "jsonrpc": "2.0",
@@ -691,6 +727,24 @@ class KnowledgePillarMCPServer:
                     self._send_json(200, reply)
 
         return ThreadingHTTPServer((host, int(port)), _Handler)
+
+    def start_embedded_http(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        path: str = "/mcp",
+    ) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+        """Start embedded HTTP MCP server in a daemon thread (falls back to a free port if busy)."""
+        try:
+            httpd = self.build_http_server(host=host, port=port, path=path)
+        except OSError:
+            httpd = self.build_http_server(host=host, port=0, path=path)
+        actual_port = httpd.server_address[1]
+        norm_path = "/" + path.strip("/")
+        url = f"http://{host}:{actual_port}{norm_path}"
+        thread = threading.Thread(target=httpd.serve_forever, name="knowledge-pillar-mcp", daemon=True)
+        thread.start()
+        return httpd, thread, url
 
     def serve_stdio(self) -> None:
         """Serve newline-delimited JSON-RPC 2.0 over stdin/stdout."""
