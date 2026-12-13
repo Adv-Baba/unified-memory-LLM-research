@@ -237,23 +237,31 @@ python3 scripts/compress_4plus1.py \
 
 ---
 
-## Step 2: Run Interactive Chat (`--auto-tune` Across M1–M6+, Intel & Snapdragon)
+## Step 2: Run Interactive Chat (`--auto-tune` + Embedded `[Knowledge-MCP]` Logger)
+
+`scripts/chat.py` automatically starts an **in-process `+1` Knowledge Pillar MCP server** (`http://127.0.0.1:8765/mcp`, `0.00 GB` extra GPU RAM) that logs every MCP tool call right inside chat — no separate MCP process needed!
 
 ```bash
 # 4+1-bit 1+4 Coordinated Interlinked (32.6 tok/s @ 2048 tok, 100% reuse; add --dense-bits 4 for 36.3 tok/s)
 python3 scripts/chat.py \
   --model-dir ./models/convert/qwen4-35b-4p1-1plus4-14L \
-  --bits 4p1 --auto-tune
+  --bits 4p1 --auto-tune --session brahma-4p1
 
 # 16+1-bit Lossless FP16 1+4 Coordinated Interlinked (30.2 tok/s, 40.96 GB BF16 PLE @ 0.00 GB RAM)
 python3 scripts/chat.py \
   --model-dir ./models/convert/qwen4-35b-16p1-1plus4-14L \
-  --bits 16p1 --auto-tune
+  --bits 16p1 --auto-tune --session brahma-16p1
 
-# Hard 4 GB Unified Memory Cap (4+1 -> 24.9 tok/s @ 99.9% reuse | 16+1 -> 10.4 tok/s @ 3.99 GB slab)
+# Hard 4 GB Unified Memory Cap:
+#   4+1 1+4-14L -> 24.9–28.1 tok/s @ 99.9% reuse | Base 4+1 256e -> 20.3–24.9 tok/s (100% OCR/JSON/French/CSP)
 python3 scripts/chat.py \
   --model-dir ./models/convert/qwen4-35b-4p1-1plus4-14L \
-  --bits 4p1 --auto-tune --max-um-gb 4 --dense-bits 8
+  --bits 4p1 --auto-tune --max-um-gb 4 --dense-bits 8 --session brahma-4p1-4gb
+
+# Base 4+1 (256e, L2-L10 lexical layers intact) @ 4 GB Cap — best for strict OCR, raw JSON, CSP & French:
+python3 scripts/chat.py \
+  --model-dir ./models/convert/qwen4-35b-a3b-gguf-4p1 \
+  --bits 4p1 --auto-tune --max-um-gb 4 --dense-bits 8 --session brahma-base-4gb
 
 # Vision-Language Chat (3+1 Dynamic-LSB)
 python3 scripts/vlm_chat.py \
@@ -261,13 +269,15 @@ python3 scripts/vlm_chat.py \
   --bits 3p1 --max-um-gb 12.0 --image ./photo.jpg
 ```
 
-### Key Runtime Flags
+### Key Runtime Flags & Chat Commands
 - `--auto-tune` — Auto-selects `dense_bits`, `kv_bits`, `max_um_gb`, `cache_flush_interval`, `loop_threshold`, `coord_top_p`, and zero-sync settings for **Apple M1–M6+**, **Intel Core Ultra / x86_64**, or **Qualcomm Snapdragon X**.
 - `--loop-threshold 0.50` / `--coord-top-p 0.80` — Runtime overrides for `1+4` interlinked loop convergence and adaptive `1..4` pillar selection.
 - `--cache-flush-interval 256` — Periodically flushes dead Metal buffers every N decode tokens during long generations (`0` = disable).
 - `--max-um-gb 4` — Hard Unified Memory cap (GB) for the expert slab (water-filling keeps all `1+4` layers 100% resident first).
-- `--session mychat` — Persist conversation history and KV cache to SSD across restarts.
-- Interactive commands: `/file <path> [prompt]`, `/stats`, `/clear`, `/quit`.
+- `--session mychat` — Persist conversation history and KV cache to SSD (`~/.tt-aistudio/kv-cache/`) for bit-identical reload across restarts (`KL = 0.00000 nats`).
+- `--no-mcp` / `--mcp-port 8765` / `--mcp-db <path>` / `--mcp-live-url <url>` — Control the embedded `+1` Knowledge Pillar MCP server (defaults to using the already-loaded live model in-process with zero extra RAM).
+- Clean multi-turn isolation: automatically strips both closed `<think>...</think>` and unclosed `<think>` blocks from history and auto-clears unrelated task switches (`>32` tokens, ignoring generic schema/formatting words) while preserving real follow-ups.
+- Interactive commands: `/file <path> [prompt]`, `/translate <lang> <text>`, `/know <key> = <content>`, `/mcp`, `/stats`, `/clear`, `/quit`.
 
 ---
 
@@ -303,17 +313,14 @@ python3 scripts/serve.py \
 
 Available endpoints: `GET /health`, `GET /stats`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (`"stream": true` supported).
 
-### Option 3: Live `+1` Knowledge Pillar MCP Server (`scripts/knowledge_mcp_server.py`)
+### Option 3: Live `+1` Knowledge Pillar MCP Server (Embedded in `chat.py` or Standalone)
 
-Keep the on-device `1+4` Brahma model compact (`3.98 GB` slab, `25–36 tok/s`) while offloading static multilingual translation (e.g. French), glossaries, and domain knowledge to a zero-dependency **MCP JSON-RPC 2.0 server** (SQLite FTS5 static store + live OpenAI-compatible inference bridge with strict `system`/`user` role isolation):
+- **Embedded (default):** Automatically starts inside `scripts/chat.py` on `http://127.0.0.1:8765/mcp` (`0.00 GB` extra GPU RAM) using the already-loaded model (`embedded-live`) and logs every tool call live in chat (`[Knowledge-MCP] ...`).
+- **Pure dynamic translation:** `knowledge_translate` uses **zero hardcoded static seeds** — every translation runs dynamically through the live inference bridge with strict `system`/`user` role isolation (immune to prompt injection) and automatic `<think>` stripping. The SQLite FTS5 store starts empty (`0` entries) and only holds user-added knowledge (`/know` / `knowledge_upsert`).
+- **Standalone CLI** (runs even on headless/Intel/Snapdragon/Linux machines without `mlx`):
 
 ```bash
-# 1. (Optional) Start live reference inference server on :8000
-python3 scripts/serve.py \
-  --model-dir ./models/convert/qwen4-35b-a3b-gguf-4p1 \
-  --bits 4p1 --auto-tune --max-um-gb 4 --port 8000
-
-# 2. Start the Live +1 Knowledge Pillar MCP Server (Streamable HTTP on :8765/mcp; also supports --transport stdio)
+# Optional standalone mode (Streamable HTTP on :8765/mcp; also supports --transport stdio)
 python3 scripts/knowledge_mcp_server.py \
   --transport http --host 127.0.0.1 --port 8765 \
   --live-server-url http://127.0.0.1:8000/v1
