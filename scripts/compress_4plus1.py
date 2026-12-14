@@ -163,6 +163,12 @@ def main() -> None:
         help="Auxiliary distillation weight encouraging distinct capabilities across the 4 pillars (default: 0.01)",
     )
     parser.add_argument(
+        "--pillar-weights",
+        type=str,
+        default="1.0,1.0,2.0,2.0",
+        help="Per-pillar distillation emphasis weights P0,P1,P2,P3 (default: 1.0,1.0,2.0,2.0 -> 2x high training on P2 memory_vision & P3 philosophy_emotion)",
+    )
+    parser.add_argument(
         "--max-loops",
         type=int,
         default=3,
@@ -211,6 +217,10 @@ def main() -> None:
         else None
     )
 
+    pillar_weights = tuple(float(tok.strip()) for tok in args.pillar_weights.split(",") if tok.strip())
+    if not pillar_weights:
+        pillar_weights = (1.0, 1.0, 2.0, 2.0)
+
     cfg = PillarCompressionConfig(
         num_pillars=args.num_pillars,
         top_k=args.top_k,
@@ -241,6 +251,7 @@ def main() -> None:
         independent_pillars=not args.no_independent_pillars,
         indep_solo_weight=args.indep_solo_weight,
         indep_ortho_weight=args.indep_ortho_weight,
+        pillar_loss_weights=pillar_weights,
         max_loops=args.max_loops,
         loop_threshold=args.loop_threshold,
         loop_tol=args.loop_tol,

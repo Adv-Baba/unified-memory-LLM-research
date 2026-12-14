@@ -35,6 +35,9 @@ from mlx_lm.generate import stream_generate
 
 from nplus1_moe.moe_runtime import DEFAULT_MAX_UM_GB, DEFAULT_PREFILL_STEP_SIZE, detect_hardware_profile
 from nplus1_moe import configure_dynamic_slab, load_nplus1_model
+from nplus1_moe.cognitive_pillars import DEFAULT_P2_MEMORY_DB, LiveSessionMemory
+from nplus1_moe.inference_guard import make_reasoning_guard_processors
+from nplus1_moe.knowledge_search import DuckDuckGoKnowledgeSearch, should_trigger_live_search
 from nplus1_moe.knowledge_mcp import (
     DEFAULT_KNOWLEDGE_DB,
     KnowledgePillarMCPServer,
@@ -319,6 +322,8 @@ def main():
     parser.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
     parser.add_argument("--temp", "--temperature", type=float, default=0.0, dest="temperature", help="Sampling temperature (0.0 = greedy decoding)")
+    parser.add_argument("--repetition-penalty", type=float, default=1.06, help="Mild sliding-window repetition penalty to prevent greedy loops (1.0 = disable, default: 1.06)")
+    parser.add_argument("--max-think-tokens", type=int, default=0, help="Hard cap on <think> tokens before forcing </think> (0 = loop-breaker only)")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")
     parser.add_argument(
         "--min-load-k",
@@ -365,7 +370,11 @@ def main():
         help="Auto-select dense_bits, kv_bits, max_um_gb, cache flush, and 1+4 loop thresholds for Apple Silicon (M1-M6+), Intel, or Snapdragon",
     )
     parser.add_argument("--max-history-tokens", type=int, default=None, help="History token budget (default: context_length - max_tokens)")
-    parser.add_argument("--no-mcp", action="store_true", help="Disable embedded +1 Knowledge Pillar MCP server")
+    parser.add_argument("--no-ddg-search", action="store_true", help="Disable +1 Knowledge Pillar live DuckDuckGo search")
+    parser.add_argument("--no-p2-memory", action="store_true", help="Disable P2 live session memory & visual memory seed")
+    parser.add_argument("--p2-memory-db", default=str(DEFAULT_P2_MEMORY_DB), help="SQLite FTS5 live session DB for P2 (memory_vision)")
+    parser.add_argument("--enable-mcp", action="store_true", help="Opt-in to start embedded MCP server (disabled by default during token generation)")
+    parser.add_argument("--no-mcp", action="store_true", help="Keep embedded MCP server disabled (default)")
     parser.add_argument("--mcp-port", type=int, default=8765, help="Port for embedded +1 Knowledge Pillar MCP server (default: 8765)")
     parser.add_argument("--mcp-db", default=str(DEFAULT_KNOWLEDGE_DB), help="SQLite FTS5 static knowledge DB path")
     parser.add_argument("--mcp-live-url", default=None, help="Optional external live OpenAI server URL for Knowledge MCP (defaults to embedded model)")
@@ -491,7 +500,7 @@ def main():
             summary = f"src={res.get('source', 'ok')}"
         print(f"[Knowledge-MCP] {tname} -> {summary} ({ms:.1f} ms)", flush=True)
 
-    if not args.no_mcp:
+    if args.enable_mcp and not args.no_mcp:
         mcp_store = StaticKnowledgeStore(args.mcp_db)
         mcp_bridge = LiveInferenceBridge(
             base_url=args.mcp_live_url,
@@ -503,10 +512,22 @@ def main():
         st_info = mcp_store.stats()
         print(
             f"[Knowledge-MCP] Active on {mcp_url} "
-            f"(DB: {st_info['total_entries']} user entries | 6 tools | bridge: {mcp_bridge.mode} | 0.00 GB RAM)\n"
+            f"(DB: {st_info['total_entries']} user entries | 6 tools | bridge: {mcp_bridge.mode} | 0.00 GB RAM)"
         )
-    else:
-        print()
+
+    ddg_search = None if args.no_ddg_search else DuckDuckGoKnowledgeSearch()
+    p2_memory = (
+        None
+        if args.no_p2_memory
+        else LiveSessionMemory(db_path=args.p2_memory_db, session_id=args.session or "live")
+    )
+    print(
+        "[1+4 Cognitive Pillars] "
+        f"+1 Knowledge: {'DuckDuckGo Live Search' if ddg_search else 'Offline'} | "
+        "P0: reasoning_logic | P1: code_math | "
+        f"P2: memory_vision ({f'{p2_memory.count()} memories, visual seed ready' if p2_memory else 'off'}) | "
+        "P3: philosophy_emotion\n"
+    )
 
     def _reset_transient() -> None:
         ctrl = getattr(model, "_zero_sync_ctrl", None)
@@ -628,6 +649,37 @@ def main():
                 payload = (rpc_res or {}).get("result", {}).get("structuredContent", {})
                 print(f"Model ({t_lang}) > {payload.get('translation') or payload}\n")
                 continue
+            if user_input.lower().startswith("/search "):
+                if ddg_search is None:
+                    print("[+1-DDG] Disabled (--no-ddg-search).\n")
+                    continue
+                q_str = user_input[8:].strip()
+                t_s0 = time.perf_counter()
+                hits = ddg_search.search(q_str, max_results=4)
+                print(f"[+1-DDG] {len(hits)} live results in {(time.perf_counter() - t_s0)*1000:.0f} ms:")
+                for idx_h, h in enumerate(hits, 1):
+                    print(f"  {idx_h}. {h.title}: {h.snippet[:160]}" + (f" ({h.url})" if h.url else ""))
+                print()
+                continue
+            if user_input.lower() == "/memory" or user_input.lower().startswith("/memory "):
+                if p2_memory is None:
+                    print("[P2-Memory] Disabled (--no-p2-memory).\n")
+                    continue
+                mq = user_input[7:].strip() or "recent session"
+                recs = p2_memory.recall(mq, top_k=5)
+                print(f"[P2-Memory] {len(recs)} recalled memories (total={p2_memory.count()}):")
+                for rec in recs:
+                    print(f"  - [{rec.role} | {rec.emotional_tone}] {rec.content[:140]} (cues: {rec.visual_cue})")
+                print()
+                continue
+            if user_input.lower().startswith("/seed"):
+                if p2_memory is None:
+                    print("[P2-VisionSeed] Disabled (--no-p2-memory).\n")
+                    continue
+                cue = user_input[5:].strip() or (history[-1]["content"] if history else "quiet twilight reflection")
+                seed, _ = p2_memory.create_visual_memory_seed(cue)
+                print(f"[P2-VisionSeed] {json.dumps(seed.to_dict(), indent=2)}\n")
+                continue
             if user_input.lower() == "/stats":
                 loaded = sum(m.num_loaded for m in moes)
                 slab_gb = _allocated_slab_gb(loaded)
@@ -656,11 +708,30 @@ def main():
                 mx.clear_cache()
             if ctx_note:
                 print(f"[{ctx_note}]")
+            # Gather live +1 Knowledge (DuckDuckGo) & P2 (Live Session Memory) grounding without mutating saved history
+            live_blocks: list[str] = []
+            if ddg_search is not None and should_trigger_live_search(user_input):
+                t_ddg = time.perf_counter()
+                ddg_hits = ddg_search.search(user_input, max_results=3)
+                if ddg_hits:
+                    live_blocks.append(ddg_search.format_knowledge_context(user_input, ddg_hits))
+                    print(f"[+1-DDG] Grounded with {len(ddg_hits)} live results ({(time.perf_counter() - t_ddg)*1000:.0f} ms)")
+            if p2_memory is not None:
+                p2_ctx = p2_memory.format_session_context(user_input, top_k=3)
+                if p2_ctx:
+                    live_blocks.append(p2_ctx)
+
             history.append({"role": "user", "content": user_input})
+            turn_messages = list(history)
+            if live_blocks:
+                turn_messages[-1] = {
+                    "role": "user",
+                    "content": "\n\n".join(live_blocks) + "\n\nUser request:\n" + user_input,
+                }
             prompt_text = (
-                tokenizer.apply_chat_template(history, tokenize=False, add_generation_prompt=True)
+                tokenizer.apply_chat_template(turn_messages, tokenize=False, add_generation_prompt=True)
                 if getattr(tokenizer, "chat_template", None)
-                else "\n".join(f"{m['role']}: {m['content']}" for m in history) + "\nassistant: "
+                else "\n".join(f"{m['role']}: {m['content']}" for m in turn_messages) + "\nassistant: "
             )
 
             # Enforce hard context_length ceiling on prompt tokens so 32K never OOMs
@@ -718,6 +789,14 @@ def main():
             if args.temperature > 0.0:
                 from mlx_lm.sample_utils import make_sampler
                 gen_kwargs["sampler"] = make_sampler(temp=float(args.temperature))
+            guard_procs = make_reasoning_guard_processors(
+                tokenizer,
+                prompt_text=prompt_text,
+                repetition_penalty=args.repetition_penalty,
+                max_think_tokens=args.max_think_tokens,
+            )
+            if guard_procs:
+                gen_kwargs["logits_processors"] = guard_procs
 
             if not show_progress:
                 print("\nModel > ", end="", flush=True)
@@ -758,7 +837,12 @@ def main():
             if cancelled and not reply_text:
                 history.pop()
                 continue
-            history.append({"role": "assistant", "content": _clean_assistant_for_history(reply_text)})
+            cleaned_reply = _clean_assistant_for_history(reply_text)
+            history.append({"role": "assistant", "content": cleaned_reply})
+            if p2_memory is not None:
+                p2_memory.record_turn("user", user_input)
+                if cleaned_reply:
+                    p2_memory.record_turn("assistant", cleaned_reply)
             _save_history()
 
             dt = (time.perf_counter() - t_start) if t_start else 1.0
@@ -779,6 +863,8 @@ def main():
             )
     finally:
         _reset_transient()
+        if p2_memory is not None:
+            p2_memory.close()
         if mcp_httpd is not None:
             mcp_httpd.shutdown()
             mcp_httpd.server_close()

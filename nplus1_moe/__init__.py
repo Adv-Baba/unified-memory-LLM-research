@@ -39,6 +39,11 @@ from .moe_runtime import (
 )
 from .vlm_runtime import load_nplus1_vlm
 from .api import EngineStats, GenerationResult, NPlus1Engine
+from .inference_guard import (
+    ReasoningGuardLogitsProcessor,
+    make_reasoning_guard_processors,
+    resolve_think_token_ids,
+)
 from .gguf_reader import GGUFReader, GGUFTensorInfo, dequantize_ggml
 from .converters import (
     DEFAULT_CONVERT_ROOT,
@@ -53,6 +58,19 @@ from .converters import (
     SafetensorsModelConverter,
     create_converter,
     resolve_convert_out_dir,
+)
+from .cognitive_pillars import (
+    DEFAULT_P2_MEMORY_DB,
+    LiveSessionMemory,
+    MemoryRecord,
+    VisualMemorySeed,
+    extract_visual_motifs,
+    infer_emotional_tone,
+)
+from .knowledge_search import (
+    DuckDuckGoKnowledgeSearch,
+    SearchResult,
+    should_trigger_live_search,
 )
 from .knowledge_mcp import (
     DEFAULT_KNOWLEDGE_DB,
@@ -88,6 +106,13 @@ from .gemma_repair import (
     load_gemma_mlp_weights,
     project_gemma_mlp_to_pillar_basis,
     splice_gemma_residual_into_dead_neurons,
+)
+from .kl_distill import (
+    KLDistillConfig,
+    build_symbolic_distillation_corpus,
+    compute_residual_highway_kl,
+    distill_layer_logit_kl,
+    run_large_corpus_kl_distillation,
 )
 from .pillar_compressor import (
     DEFAULT_PILLAR_CALIBRATION_PROMPTS,
@@ -141,6 +166,9 @@ __all__ = [
     "NPlus1Engine",
     "GenerationResult",
     "EngineStats",
+    "ReasoningGuardLogitsProcessor",
+    "make_reasoning_guard_processors",
+    "resolve_think_token_ids",
     "GGUFReader",
     "GGUFTensorInfo",
     "dequantize_ggml",
@@ -156,6 +184,15 @@ __all__ = [
     "SafetensorsModelConverter",
     "create_converter",
     "resolve_convert_out_dir",
+    "DEFAULT_P2_MEMORY_DB",
+    "LiveSessionMemory",
+    "MemoryRecord",
+    "VisualMemorySeed",
+    "extract_visual_motifs",
+    "infer_emotional_tone",
+    "DuckDuckGoKnowledgeSearch",
+    "SearchResult",
+    "should_trigger_live_search",
     "DEFAULT_KNOWLEDGE_DB",
     "KnowledgePillarMCPServer",
     "LiveInferenceBridge",
@@ -176,6 +213,11 @@ __all__ = [
     "dequantize_4p1_matrix",
     "dequantize_16p1_matrix",
     "dequantize_expert_slot",
+    "KLDistillConfig",
+    "build_symbolic_distillation_corpus",
+    "compute_residual_highway_kl",
+    "distill_layer_logit_kl",
+    "run_large_corpus_kl_distillation",
     "PILLAR_NAMES",
     "DEFAULT_PILLAR_CALIBRATION_PROMPTS",
     "QWEN4_35B_21L_ESCAPE_LAYERS",

@@ -22,6 +22,7 @@ from typing import Iterator, Literal, Sequence
 import mlx.core as mx
 from mlx_lm.generate import stream_generate
 
+from .inference_guard import make_reasoning_guard_processors
 from .kv_session import SessionKVCache, model_fingerprint, session_file
 from .moe_runtime import (
     DEFAULT_MAX_UM_GB,
@@ -113,6 +114,8 @@ class NPlus1Engine:
         loop_threshold: float | None = None,
         coord_top_p: float | None = None,
         auto_tune: bool = False,
+        repetition_penalty: float = 1.06,
+        max_think_tokens: int = 0,
     ):
         self.hw_profile: HardwareProfile = detect_hardware_profile()
         if auto_tune:
@@ -138,6 +141,8 @@ class NPlus1Engine:
         self.prefill_step_size = int(prefill_step_size)
         self.kv_bits = int(kv_bits) if kv_bits is not None else None
         self.cache_flush_interval = max(0, int(cache_flush_interval))
+        self.repetition_penalty = float(repetition_penalty)
+        self.max_think_tokens = max(0, int(max_think_tokens))
         self._lock = threading.Lock()
         self._closed = False
         # Per-conversation KV caches reused across turns. Only the most recent `max_memory_sessions`
@@ -313,6 +318,14 @@ class NPlus1Engine:
             kwargs["quantized_kv_start"] = 2048
         if sampler is not None:
             kwargs["sampler"] = sampler
+        guard_procs = make_reasoning_guard_processors(
+            self.tokenizer,
+            prompt_text=prompt_text,
+            repetition_penalty=self.repetition_penalty,
+            max_think_tokens=self.max_think_tokens,
+        )
+        if guard_procs:
+            kwargs["logits_processors"] = guard_procs
 
         with self._lock:
             self.store.reset_stats()
@@ -369,6 +382,14 @@ class NPlus1Engine:
             kwargs["quantized_kv_start"] = 2048
         if sampler is not None:
             kwargs["sampler"] = sampler
+        guard_procs = make_reasoning_guard_processors(
+            self.tokenizer,
+            prompt_text=prompt_text,
+            repetition_penalty=self.repetition_penalty,
+            max_think_tokens=self.max_think_tokens,
+        )
+        if guard_procs:
+            kwargs["logits_processors"] = guard_procs
 
         with self._lock:
             chunks: list[str] = []
