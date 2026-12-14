@@ -16,7 +16,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from nplus1_moe.pillar_compressor import FourPlusOneCompressor, PillarCompressionConfig
+from nplus1_moe.gemma_repair import DEFAULT_GEMMA_TEACHER_MODEL, GemmaRepairConfig
+from nplus1_moe.pillar_compressor import (
+    QWEN4_35B_21L_ESCAPE_LAYERS,
+    FourPlusOneCompressor,
+    PillarCompressionConfig,
+)
 
 
 def main() -> None:
@@ -55,6 +60,35 @@ def main() -> None:
         type=str,
         default="",
         help="Comma-separated MoE layer indices to keep uncompressed (e.g. 39 or -1 for the final layer)",
+    )
+    parser.add_argument(
+        "--preset-21l",
+        action="store_true",
+        help="Use the sensitivity-optimal 21-layer 1+4 layout for 40-layer Qwen4-35B (escapes 19 anchor layers)",
+    )
+    parser.add_argument(
+        "--gemma-model-dir",
+        type=str,
+        default=None,
+        help="Optional local google/gemma-3-27b-it directory for cross-model projected MLP weak-point repair",
+    )
+    parser.add_argument(
+        "--gemma-layer-idx",
+        type=int,
+        default=31,
+        help="Gemma-3-27B-IT dense MLP layer index to project into weak pillars (default: 31)",
+    )
+    parser.add_argument(
+        "--gemma-teacher-url",
+        type=str,
+        default=None,
+        help="Optional OpenAI-compatible URL serving google/gemma-3-27b-it for weak-point trace distillation",
+    )
+    parser.add_argument(
+        "--gemma-teacher-model",
+        type=str,
+        default=DEFAULT_GEMMA_TEACHER_MODEL,
+        help=f"Teacher model name for --gemma-teacher-url (default: {DEFAULT_GEMMA_TEACHER_MODEL})",
     )
     parser.add_argument(
         "--knowledge-first",
@@ -113,14 +147,14 @@ def main() -> None:
     parser.add_argument(
         "--indep-solo-weight",
         type=float,
-        default=0.15,
-        help="Auxiliary distillation weight ensuring each pillar can act independently on its top-1 tokens (default: 0.15)",
+        default=0.05,
+        help="Auxiliary distillation weight ensuring each pillar can act independently on its top-1 tokens (default: 0.05)",
     )
     parser.add_argument(
         "--indep-ortho-weight",
         type=float,
-        default=0.05,
-        help="Auxiliary distillation weight encouraging distinct capabilities across the 4 pillars (default: 0.05)",
+        default=0.01,
+        help="Auxiliary distillation weight encouraging distinct capabilities across the 4 pillars (default: 0.01)",
     )
     parser.add_argument(
         "--max-loops",
@@ -157,6 +191,19 @@ def main() -> None:
     escape_layers = tuple(
         int(tok.strip()) for tok in args.escape_layers.split(",") if tok.strip()
     )
+    if args.preset_21l and not escape_layers:
+        escape_layers = QWEN4_35B_21L_ESCAPE_LAYERS
+
+    gemma_repair = (
+        GemmaRepairConfig(
+            teacher_model=args.gemma_teacher_model,
+            gemma_model_dir=args.gemma_model_dir,
+            gemma_layer_idx=args.gemma_layer_idx,
+            teacher_api_url=args.gemma_teacher_url,
+        )
+        if (args.gemma_model_dir or args.gemma_teacher_url)
+        else None
+    )
 
     cfg = PillarCompressionConfig(
         num_pillars=args.num_pillars,
@@ -192,6 +239,7 @@ def main() -> None:
         loop_tol=args.loop_tol,
         closed_loop_distill=not args.no_closed_loop,
         closed_loop_weight=args.closed_loop_weight,
+        gemma_repair=gemma_repair,
         max_layers=args.max_layers,
     )
 

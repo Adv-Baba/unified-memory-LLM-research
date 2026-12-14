@@ -19,6 +19,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from nplus1_moe.gemma_repair import project_gemma_mlp_to_pillar_basis
 from nplus1_moe.knowledge_pillar import dequantize_expert_slot
 from nplus1_moe.moe_runtime import (
     FastSlab4P1MoE,
@@ -43,6 +44,7 @@ from nplus1_moe.pillar_compressor import (
     align_expert_neurons,
     collapse_router_gate,
     distill_single_layer_moe,
+    select_safe_compressed_layers,
 )
 from nplus1_moe.q2p1 import HEADER_SIZE
 from nplus1_moe.q4p1 import MAGIC_4P1, Q4P1PacketLayout, Q4P1SSDStore, quantize_4p1bit_sorted
@@ -1205,6 +1207,43 @@ def test_factorial_4way_and_independent_pillars() -> None:
     )
 
 
+def test_21l_selection_and_gemma_weak_point_repair() -> None:
+    # 1. Verify select_safe_compressed_layers picks exact 21 safest layers while protecting boundaries (0, 1, 39)
+    errs = {i: (0.05 if i in (0, 1, 39) else float((i * 17) % 40) / 40.0) for i in range(40)}
+    comp21, esc19 = select_safe_compressed_layers(errs, target_compressed=21, protect_layers=(0, 1, -1))
+    assert len(comp21) == 21 and len(esc19) == 19
+    assert 0 in esc19 and 1 in esc19 and 39 in esc19
+    assert len(set(comp21) | set(esc19)) == 40 and not (set(comp21) & set(esc19))
+
+    # 2. Verify cross-dimension Gemma-3-27B-IT MLP projection (D_g=192, F_g=512 -> D_t=64, F_t=128) reduces residual error!
+    rng = np.random.default_rng(2700)
+    D_g, F_g = 192, 512
+    D_t, F_t, N = 64, 128, 96
+    gemma_gate = rng.standard_normal((F_g, D_g)).astype(np.float32) * 0.05
+    gemma_up = rng.standard_normal((F_g, D_g)).astype(np.float32) * 0.05
+    gemma_down = rng.standard_normal((D_g, F_g)).astype(np.float32) * 0.05
+    x_in = rng.standard_normal((N, D_t)).astype(np.float32)
+    # Synthetic nonlinear residual (teacher - student) in D_t space
+    w_true = rng.standard_normal((D_t, 16)).astype(np.float32) * 0.2
+    h_true = np.maximum(0.0, x_in @ rng.standard_normal((D_t, 16)).astype(np.float32))
+    y_res = (h_true @ w_true.T).astype(np.float32)
+
+    wg_p, wu_p, wd_p = project_gemma_mlp_to_pillar_basis(
+        gemma_gate, gemma_up, gemma_down, x_in, y_res, target_d_ff=F_t, projection_rank=32, ridge_lambda=1e-2
+    )
+    assert wg_p.shape == (F_t, D_t) and wu_p.shape == (F_t, D_t) and wd_p.shape == (D_t, F_t)
+    g_a = x_in @ wg_p.T
+    u_a = x_in @ wu_p.T
+    y_pred = ((g_a / (1.0 + np.exp(-np.clip(g_a, -30.0, 30.0)))) * u_a) @ wd_p.T
+    err_before = float(np.linalg.norm(y_res))
+    err_after = float(np.linalg.norm(y_res - y_pred))
+    assert err_after < err_before * 0.75, f"Gemma projection failed to reduce residual: {err_before:.4f} -> {err_after:.4f}"
+    print(
+        f"12. 21-layer auto-selection + Gemma-3-27B cross-dim MLP residual projection "
+        f"({err_before:.3f} -> {err_after:.3f}) -> PASS"
+    )
+
+
 def check_saved_chat(model_dir: Path, bits: str, dense_bits: int) -> None:
     from mlx_lm.generate import stream_generate
     from nplus1_moe import configure_dynamic_slab, load_nplus1_model
@@ -1262,6 +1301,7 @@ def main() -> None:
     test_coordinated_interlinked_loop()
     test_closed_loop_sequential_distillation()
     test_factorial_4way_and_independent_pillars()
+    test_21l_selection_and_gemma_weak_point_repair()
     if args.model_dir is not None:
         check_saved_chat(args.model_dir, args.bits, args.dense_bits)
     print("ALL 4 + 1 PILLAR COMPRESSION TESTS PASSED!")

@@ -78,9 +78,21 @@ from .knowledge_pillar import (
     select_broad_experts,
     subtract_pillar_subspace,
 )
+from .gemma_repair import (
+    DEFAULT_GEMMA_MLX_REPO,
+    DEFAULT_GEMMA_TEACHER_MODEL,
+    WEAK_POINT_REPAIR_PROMPTS,
+    GemmaRepairConfig,
+    fetch_gemma_layer_safetensors,
+    generate_gemma_weak_point_traces,
+    load_gemma_mlp_weights,
+    project_gemma_mlp_to_pillar_basis,
+    splice_gemma_residual_into_dead_neurons,
+)
 from .pillar_compressor import (
     DEFAULT_PILLAR_CALIBRATION_PROMPTS,
     PILLAR_NAMES,
+    QWEN4_35B_21L_ESCAPE_LAYERS,
     ClusterMerger,
     CoActivationClusterer,
     ExpertClusterer,
@@ -94,6 +106,7 @@ from .pillar_compressor import (
     calibrate_4plus1_routers_kl,
     collapse_router_gate,
     collect_routing_profiles,
+    select_safe_compressed_layers,
 )
 
 __all__ = [
@@ -165,6 +178,17 @@ __all__ = [
     "dequantize_expert_slot",
     "PILLAR_NAMES",
     "DEFAULT_PILLAR_CALIBRATION_PROMPTS",
+    "QWEN4_35B_21L_ESCAPE_LAYERS",
+    "DEFAULT_GEMMA_TEACHER_MODEL",
+    "DEFAULT_GEMMA_MLX_REPO",
+    "WEAK_POINT_REPAIR_PROMPTS",
+    "GemmaRepairConfig",
+    "fetch_gemma_layer_safetensors",
+    "load_gemma_mlp_weights",
+    "project_gemma_mlp_to_pillar_basis",
+    "splice_gemma_residual_into_dead_neurons",
+    "generate_gemma_weak_point_traces",
+    "select_safe_compressed_layers",
     "PillarCompressionConfig",
     "RoutingProfile",
     "LayerCompressionSummary",
