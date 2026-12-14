@@ -103,11 +103,11 @@ DEFAULT_PILLAR_CALIBRATION_PROMPTS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Verified KL-optimal 21-layer 1+4 layout for 40-layer Qwen4-35B-A3B
-# (all 14 proven layers + 7 lowest end-to-end logit-KL layers L11,12,15,19,23,33,36;
-# escapes 19 high-KL reasoning/PLE/boundary anchors).
+# Verified Linear-Attention-Only 21-layer 1+4 layout for 40-layer Qwen4-35B-A3B:
+# Compresses the 21 lowest-KL linear_attention layers [4,5,8,9,10,12,13,16,17,20,21,22,25,28,29,30,32,33,34,36,37]
+# while keeping ALL 10 full_attention hubs [3,7,11,15,19,23,27,31,35,39] + boundary/PLE [0,1,2] + 6 high-KL linear layers escaped!
 QWEN4_35B_21L_ESCAPE_LAYERS: tuple[int, ...] = (
-    0, 1, 14, 16, 17, 18, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 32, 38, 39
+    0, 1, 2, 3, 6, 7, 11, 14, 15, 18, 19, 23, 24, 26, 27, 31, 35, 38, 39
 )
 
 
@@ -167,6 +167,7 @@ class PillarCompressionConfig:
     top_k: int = 2  # top-1 or top-2 of the 4 pillars per token (+1 always runs)
     source_bits: str | None = None  # auto-detect if None
     output_bits: str = "4p1"  # "4p1" | "2p1" | "16p1"
+    escaped_bits: str | None = None  # None = same as output_bits; e.g. output_bits="16p1", escaped_bits="4p1" for hybrid precision!
     pillar_intermediate_size: int | None = None  # None = keep base moe_intermediate_size (must be % 32 == 0)
     align_neurons: bool = True  # greedy cosine neuron alignment before averaging
     merge_top_m: int = 8  # merge top-M highest-mass experts per cluster (0 = all); prevents tail dilution
@@ -2119,6 +2120,8 @@ class FourPlusOneCompressor:
         q_cfg = raw_cfg.get("quantization", tc.get("quantization", {"bits": 4, "group_size": 64}))
         src_bits, src_store = open_expert_store(src_path, bits=cfg.source_bits)
         encoder = EncoderRegistry.get(cfg.output_bits)
+        eff_esc_bits = cfg.escaped_bits or cfg.output_bits
+        esc_encoder = EncoderRegistry.get(eff_esc_bits)
         n_comp_layers = len(moe_layer_ids) - len(escaped_set)
         total_out_slots = max(n_comp_layers, 0) * cfg.num_pillars
         out_layout, pack_path, out_header = encoder.build_layout_and_header(
@@ -2130,7 +2133,7 @@ class FourPlusOneCompressor:
         esc_header = b""
         fd_esc: int | None = None
         if escaped_layers_sorted:
-            esc_layout, esc_default_path, esc_header = encoder.build_layout_and_header(
+            esc_layout, esc_default_path, esc_header = esc_encoder.build_layout_and_header(
                 len(escaped_layers_sorted) * num_experts, d_model, d_ff_in, dst_path
             )
             esc_pack_path = dst_path / f"experts_escaped_{esc_default_path.name.removeprefix('experts_')}"
@@ -2143,7 +2146,7 @@ class FourPlusOneCompressor:
         src_fd = getattr(src_store, "fd", getattr(src_store, "_fd", -1))
         can_raw_copy_esc = (
             esc_layout is not None
-            and src_bits == cfg.output_bits
+            and src_bits == eff_esc_bits
             and getattr(src_store.layout, "aligned_bytes", -1) == esc_layout.aligned_bytes
             and isinstance(src_fd, int)
             and src_fd >= 0
@@ -2170,7 +2173,7 @@ class FourPlusOneCompressor:
                             os.pwrite(fd_esc, raw_pkt, len(esc_header) + esc_slot * esc_layout.aligned_bytes)
                         else:
                             wg_e, wu_e, wd_e = dequantize_expert_slot(src_store, src_slot)
-                            pkt_e = encoder.encode_packet(esc_layout, wg_e, wu_e, wd_e)
+                            pkt_e = esc_encoder.encode_packet(esc_layout, wg_e, wu_e, wd_e)
                             os.pwrite(fd_esc, pkt_e, len(esc_header) + esc_slot * esc_layout.aligned_bytes)
                     esc_pos += 1
                     continue
@@ -2353,6 +2356,7 @@ class FourPlusOneCompressor:
                 "num_experts": int(num_experts),
                 "top_k": int(tc.get("num_experts_per_tok", 8)),
                 "moe_intermediate_size": int(d_ff_in),
+                "bits": eff_esc_bits,
                 "packfile": esc_pack_path.name,
             }
         kf_active = bool(cfg.knowledge_first or cfg.knowledge_first_token)

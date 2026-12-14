@@ -34,12 +34,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-model-dir", required=True, help="Base 256-expert nplus1-moe model directory (teacher)")
     parser.add_argument("--target-model-dir", required=True, help="Existing 1+4 compressed checkpoint to repair in-place")
-    parser.add_argument("--gemma-cache-dir", default="./models/gemma-3-27b-it-layer31", help="Cache directory for single Gemma-3-27B-IT layer")
-    parser.add_argument("--gemma-repo", default=DEFAULT_GEMMA_MLX_REPO, help="HuggingFace repo for single-layer Range fetch")
-    parser.add_argument("--gemma-layer-idx", type=int, default=31, help="Gemma-3-27B-IT dense MLP layer index (0..61)")
+    parser.add_argument("--gemma-cache-dir", default="./models/gemma-4-31b-it-layer30", help="Cache directory for single Gemma 4 layer")
+    parser.add_argument("--gemma-repo", default=DEFAULT_GEMMA_MLX_REPO, help="HuggingFace repo (google/gemma-4-31B-it or google/gemma-4-26B-A4B-it)")
+    parser.add_argument("--gemma-layer-idx", type=int, default=30, help="Gemma 4 dense MLP layer index (default: 30 for 31B-it, 15 for 26B-A4B-it)")
     parser.add_argument("--projection-rank", type=int, default=128, help="Number of dead pillar neurons to replace with Gemma residual basis")
     parser.add_argument("--residual-blend", type=float, default=0.5, help="Blend factor for spliced Gemma residual (0..1)")
-    parser.add_argument("--bits", default="4p1", choices=("2p1", "4p1", "16p1"))
+    parser.add_argument("--source-bits", default=None, choices=("2p1", "4p1", "16p1"), help="Base teacher packfile format (auto-detect if omitted)")
+    parser.add_argument("--bits", default="4p1", choices=("2p1", "4p1", "16p1"), help="Target 1+4 checkpoint pillar format")
     parser.add_argument("--steps", type=int, default=48, help="Closed-loop refinement steps per compressed layer")
     parser.add_argument("--lr", type=float, default=1.2e-3)
     parser.add_argument("--lora-rank", type=int, default=24)
@@ -52,14 +53,14 @@ def main() -> None:
         layer_idx=args.gemma_layer_idx,
         repo_id=args.gemma_repo,
     )
-    print(f"[Gemma-3-27B-IT Repair] Ready: {gemma_file} ({gemma_file.stat().st_size / 1e6:.1f} MB)", flush=True)
+    print(f"[Gemma-4 Repair] Ready: {gemma_file} ({gemma_file.stat().st_size / 1e6:.1f} MB)", flush=True)
 
     merged_prompts = {
         dom: tuple(DEFAULT_PILLAR_CALIBRATION_PROMPTS.get(dom, ())) + tuple(WEAK_POINT_REPAIR_PROMPTS.get(dom, ()))
         for dom in DEFAULT_PILLAR_CALIBRATION_PROMPTS
     }
     cal_cfg = PillarCompressionConfig(
-        source_bits=args.bits,
+        source_bits=args.source_bits,
         output_bits=args.bits,
         use_calibration=True,
         calibration_prompts=merged_prompts,
@@ -67,7 +68,7 @@ def main() -> None:
         max_layer_io_tokens=1024,
         max_um_gb=args.max_um_gb,
     )
-    print(f"[Gemma-3-27B-IT Repair] Capturing weak-point teacher activations from {args.base_model_dir}...", flush=True)
+    print(f"[Gemma-4 Repair] Capturing weak-point teacher activations from {args.base_model_dir}...", flush=True)
     prof = collect_routing_profiles(Path(args.base_model_dir), cal_cfg, capture_layer_io=True)
 
     repair_cfg = GemmaRepairConfig(
@@ -78,7 +79,7 @@ def main() -> None:
         residual_blend=args.residual_blend,
     )
     print(
-        f"[Gemma-3-27B-IT Repair] Splicing Layer {args.gemma_layer_idx} (rank={args.projection_rank}) "
+        f"[Gemma-4 Repair] Splicing {args.gemma_repo} Layer {args.gemma_layer_idx} (rank={args.projection_rank}) "
         f"& refining {args.target_model_dir}...",
         flush=True,
     )
@@ -102,7 +103,7 @@ def main() -> None:
         gemma_repair=repair_cfg,
     )
     print(
-        f"\n[Gemma-3-27B-IT Repair Complete] loss {l_init:.4f} -> {l_final:.4f} | "
+        f"\n[Gemma-4 Repair Complete] loss {l_init:.4f} -> {l_final:.4f} | "
         f"elapsed {time.perf_counter() - t0:.1f}s | checkpoint={args.target_model_dir}",
         flush=True,
     )

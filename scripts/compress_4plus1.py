@@ -34,6 +34,12 @@ def main() -> None:
     parser.add_argument("--source-bits", choices=["2p1", "4p1", "16p1"], default=None, help="Source packfile format")
     parser.add_argument("--bits", choices=["2p1", "4p1", "16p1"], default="4p1", help="Output pillar packfile format")
     parser.add_argument(
+        "--escaped-bits",
+        choices=["2p1", "4p1", "16p1"],
+        default=None,
+        help="Optional separate format for escaped layers (e.g. --bits 16p1 --escaped-bits 4p1 for lossless FP16 pillars + compact 4+1 escaped)",
+    )
+    parser.add_argument(
         "--pillar-intermediate-size",
         type=int,
         default=None,
@@ -210,6 +216,7 @@ def main() -> None:
         top_k=args.top_k,
         source_bits=args.source_bits,
         output_bits=args.bits,
+        escaped_bits=args.escaped_bits,
         pillar_intermediate_size=args.pillar_intermediate_size,
         align_neurons=not args.no_align_neurons,
         merge_top_m=args.merge_top_m,

@@ -2561,18 +2561,17 @@ def load_nplus1_model(
 
     if quant_prefixes:
         nn.quantize(model, group_size=q_cfg["group_size"], bits=q_cfg["bits"], class_predicate=_quant_pred)
-    if mode == "16p1":
-        store_cls = Q16P1SSDStore
-        cls = FastSlab16P1MoE
-    elif mode == "4p1":
-        store_cls = Q4P1SSDStore
-        cls = FastSlab4P1MoE
-    else:
-        store_cls = Q2P1SSDStore
-        cls = FastSlab2P1MoE
+    def _resolve_store_and_cls(fmt: str):
+        if fmt == "16p1":
+            return Q16P1SSDStore, FastSlab16P1MoE
+        if fmt == "4p1":
+            return Q4P1SSDStore, FastSlab4P1MoE
+        return Q2P1SSDStore, FastSlab2P1MoE
 
+    store_cls, cls = _resolve_store_and_cls(mode)
     store = store_cls(pack_path, nocache=True, io_threads=io_threads)
     esc_store = None
+    esc_cls = cls
     if esc_set:
         esc_pack_name = esc_cfg.get("packfile")
         esc_pack_path = (model_dir / esc_pack_name) if esc_pack_name else None
@@ -2580,7 +2579,14 @@ def load_nplus1_model(
             raise FileNotFoundError(
                 f"Escaped layer packfile missing in {model_dir}: expected {esc_pack_name}"
             )
-        esc_store = store_cls(esc_pack_path, nocache=True, io_threads=io_threads)
+        esc_mode = esc_cfg.get("bits")
+        if not esc_mode and esc_pack_name:
+            for cand in ("16p1", "4p1", "2p1"):
+                if f"{cand}bit" in esc_pack_name:
+                    esc_mode = cand
+                    break
+        esc_store_cls, esc_cls = _resolve_store_and_cls(str(esc_mode or mode))
+        esc_store = esc_store_cls(esc_pack_path, nocache=True, io_threads=io_threads)
 
     num_experts = tc["num_experts"]
     if ple_store is not None:
@@ -2621,7 +2627,7 @@ def load_nplus1_model(
     for i, layer in enumerate(layers):
         if hasattr(layer, "mlp") and hasattr(layer.mlp, "switch_mlp"):
             if i in esc_set and esc_store is not None:
-                m = cls(
+                m = esc_cls(
                     layer.mlp,
                     i,
                     esc_num_experts,

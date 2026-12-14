@@ -1,21 +1,20 @@
-"""Cross-Model Weak-Point Repair for `1+4` / `4+1` Pillars using `google/gemma-3-27b-it`.
+"""Cross-Model Weak-Point Repair for `1+4` / `4+1` Pillars using Gemma 4 (`google/gemma-4-31B-it` / `google/gemma-4-26B-A4B-it`).
 
-Provides two clean, dimension-safe ways to strengthen any weak points across the 4 specialist
-pillars (reasoning, math/code, structured JSON/OCR, multilingual/French) when compressing 21+
-layers of a 256-expert MoE into 4 pillars:
+Provides dimension-safe offline weak-point repair (ZERO MCP overhead during token generation!)
+for strengthening the 4 specialist pillars (reasoning, math/code, structured JSON/OCR, French/synthesis)
+when compressing 21+ layers of a 256-expert MoE into 4 pillars:
 
-1. **Projected Gemma-3-27B-IT Layer Residual Repair (`project_gemma_mlp_to_pillar_basis`)**:
-   Loads a dense MLP layer (`gate_proj`, `up_proj`, `down_proj`) from a local `google/gemma-3-27b-it`
-   checkpoint (which lives in `d_model=5376, d_ff=21504` space), extracts its top-`r` principal
-   subspace via randomized/exact SVD, aligns it to the target model's hidden space (`d_model=2048`)
-   using Ridge/Procrustes alignment against calibration residuals `(x_in, y_teacher - y_student)`,
-   and produces a folded residual patch `(dWg, dWu, dWd)` that adds ZERO inference overhead.
+1. **Projected Gemma 4 Layer Residual Repair (`project_gemma_mlp_to_pillar_basis` + `splice_gemma_residual_into_dead_neurons`)**:
+   Streams a single dense MLP layer (`gate_proj`, `up_proj`, `down_proj`) via HTTP Range requests from
+   `google/gemma-4-31B-it` (`5376 x 21504` capability match) or `google/gemma-4-26B-A4B-it` (`2816 x 2112`
+   MoE shared-MLP speed match), extracts its top-`r` principal subspace via SVD, aligns it to the target
+   model's hidden space (`d_model=2048`) via cross-covariance SVD + Procrustes + closed-form ridge fit
+   against calibration residuals `(x_in, y_teacher - y_student)`, and surgically implants it into the
+   weakest pillar neurons (folded directly into the weights — ZERO runtime latency or MCP dependency).
 
-2. **Live Gemma-3-27B-IT Weak-Point Gold Trace Distillation (`generate_gemma_weak_point_traces`)**:
-   Queries a `google/gemma-3-27b-it` endpoint (OpenAI-compatible local/remote server or Ollama)
-   to generate high-precision target completions for known 4-pillar weak points (arithmetic,
-   cognitive reflection, raw JSON with notes, OCR denoising, French translation + injection defense,
-   and concise code) so closed-loop distillation anchors every compressed layer to crisp reasoning.
+2. **Offline Gemma 4 Weak-Point Trace Generation (`generate_gemma_weak_point_traces`)**:
+   Optionally queries an offline Gemma 4 endpoint during compression (never at inference time) to
+   generate synthetic gold distillation targets for specific weak-point prompts.
 """
 
 from __future__ import annotations
@@ -30,8 +29,9 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-DEFAULT_GEMMA_TEACHER_MODEL = "google/gemma-3-27b-it"
-DEFAULT_GEMMA_MLX_REPO = "mlx-community/gemma-3-27b-it-qat-4bit"
+DEFAULT_GEMMA_TEACHER_MODEL = "google/gemma-4-31B-it"
+DEFAULT_GEMMA_MLX_REPO = "google/gemma-4-31B-it"
+GEMMA4_MOE_SPEED_REPO = "google/gemma-4-26B-A4B-it"
 
 WEAK_POINT_REPAIR_PROMPTS: dict[str, tuple[str, ...]] = {
     "reasoning_logic": (
@@ -58,13 +58,13 @@ WEAK_POINT_REPAIR_PROMPTS: dict[str, tuple[str, ...]] = {
 
 @dataclass(frozen=True)
 class GemmaRepairConfig:
-    """Configuration for optional `google/gemma-3-27b-it` weak-point repair."""
+    """Configuration for optional offline Gemma 4 (`google/gemma-4-31B-it` / `26B-A4B-it`) weak-point repair."""
 
     teacher_model: str = DEFAULT_GEMMA_TEACHER_MODEL
-    gemma_model_dir: str | None = None  # Local HF/MLX Gemma-3-27B-IT directory for layer projection
-    gemma_layer_idx: int = 31  # Mid-late dense reasoning layer in Gemma-3-27B-IT (62 layers total)
-    gemma_hf_repo: str = DEFAULT_GEMMA_MLX_REPO  # Public MLX mirror for single-layer HTTP Range fetch
-    teacher_api_url: str | None = None  # Optional OpenAI-compatible URL serving google/gemma-3-27b-it
+    gemma_model_dir: str | None = None  # Local HF/MLX Gemma 4 directory for single-layer projection
+    gemma_layer_idx: int = 30  # Mid dense reasoning layer in Gemma-4-31B-IT (60 layers; use 15 for 26B-A4B)
+    gemma_hf_repo: str = DEFAULT_GEMMA_MLX_REPO  # Official ungated HuggingFace repo for single-layer Range fetch
+    teacher_api_url: str | None = None  # Optional offline OpenAI-compatible URL for synthetic distillation traces
     teacher_api_key: str | None = None
     projection_rank: int = 128  # SVD subspace rank for cross-dim projection (5376 -> target d_model)
     residual_blend: float = 0.50  # Bounded blend strength when folding projected residual into dead pillar slots
@@ -74,11 +74,11 @@ class GemmaRepairConfig:
 def fetch_gemma_layer_safetensors(
     out_dir: str | Path,
     *,
-    layer_idx: int = 31,
+    layer_idx: int = 30,
     repo_id: str = DEFAULT_GEMMA_MLX_REPO,
     hf_token: str | None = None,
 ) -> Path:
-    """Download ONLY a single Gemma-3-27B-IT MLP layer (~185 MB) via HTTP Range requests (no 16 GB pull!).
+    """Download ONLY a single Gemma 4 (`31B-it` / `26B-A4B-it`) MLP layer via HTTP Range requests (no full model pull!).
 
     Saves a clean standalone safetensors file `gemma_layer_{layer_idx}.safetensors` in `out_dir`
     ready for `load_gemma_mlp_weights(out_dir, layer_idx=layer_idx)`.
@@ -95,8 +95,8 @@ def fetch_gemma_layer_safetensors(
 
     tree_url = f"https://huggingface.co/api/models/{repo_id}/tree/main"
     tree = json.loads(urllib.request.urlopen(urllib.request.Request(tree_url, headers=headers), timeout=15).read().decode())
-    shards = sorted(f["path"] for f in tree if f["path"].endswith(".safetensors"))
-    if not shards:
+    all_shards = sorted(f["path"] for f in tree if f["path"].endswith(".safetensors"))
+    if not all_shards:
         raise FileNotFoundError(f"No .safetensors shards found in HuggingFace repo {repo_id}")
 
     wanted_suffixes = tuple(
@@ -104,6 +104,21 @@ def fetch_gemma_layer_safetensors(
         for proj in ("gate_proj", "up_proj", "down_proj")
         for part in ("weight", "scales", "biases")
     )
+
+    # Fast path: jump directly to only the 1-2 shards listed in model.safetensors.index.json if they match tree
+    shards = all_shards
+    all_shard_set = set(all_shards)
+    try:
+        idx_url = f"https://huggingface.co/{repo_id}/raw/main/model.safetensors.index.json"
+        wm = json.loads(urllib.request.urlopen(urllib.request.Request(idx_url, headers=headers), timeout=10).read().decode()).get("weight_map", {})
+        targeted = sorted({
+            shard for k, shard in wm.items()
+            if "vision_tower" not in k and k.endswith(wanted_suffixes) and shard in all_shard_set
+        })
+        if targeted:
+            shards = targeted
+    except Exception:
+        pass
 
     out_hdr: dict[str, Any] = {}
     raw_chunks: list[bytes] = []
@@ -120,7 +135,10 @@ def fetch_gemma_layer_safetensors(
         shard_hdr = json.loads(head_buf[8 : 8 + hdr_len].decode("utf-8"))
         data_base = 8 + hdr_len
 
-        matched = [k for k in shard_hdr if k != "__metadata__" and k.endswith(wanted_suffixes)]
+        matched = [
+            k for k in shard_hdr
+            if k != "__metadata__" and "vision_tower" not in k and k.endswith(wanted_suffixes)
+        ]
         for k in sorted(matched):
             meta = shard_hdr[k]
             s0, s1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
@@ -194,14 +212,15 @@ def splice_gemma_residual_into_dead_neurons(
 
 
 def load_gemma_mlp_weights(
-    gemma_model_dir: str | Path, layer_idx: int = 31
+    gemma_model_dir: str | Path, layer_idx: int = 30
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load `(gate_proj, up_proj, down_proj)` FP32 weights for one layer from a local Gemma-3-27B-IT checkpoint."""
+    """Load `(gate_proj, up_proj, down_proj)` FP32 weights for one layer from a local Gemma 4 / Gemma 3 checkpoint."""
     root = Path(gemma_model_dir)
     if not root.exists():
         raise FileNotFoundError(f"Gemma model directory not found: {root}")
 
     candidates = [
+        f"model.language_model.layers.{layer_idx}.mlp",
         f"language_model.model.layers.{layer_idx}.mlp",
         f"model.layers.{layer_idx}.mlp",
         f"layers.{layer_idx}.mlp",
