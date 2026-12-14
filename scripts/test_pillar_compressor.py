@@ -25,6 +25,7 @@ from nplus1_moe.moe_runtime import (
     _ChunkController,
     _ChunkedDecoderLayer,
     _attach_synthesized_shared_experts,
+    build_factorial_basis,
     configure_dynamic_slab,
 )
 from nplus1_moe.pillar_compressor import (
@@ -728,6 +729,8 @@ def test_coordinated_interlinked_loop() -> None:
         store = Q4P1SSDStore(pack_path)
         try:
             rt_orig = SimpleNamespace(
+                layer_idx=0,
+                num_experts=P,
                 gate=dm.gate,
                 top_k=2,
                 shared_expert=dm.shared_expert,
@@ -861,6 +864,347 @@ def test_closed_loop_sequential_distillation() -> None:
     print(f"10. Closed-loop sequential student propagation & blended distillation ({init_l:.4f} -> {final_l:.4f}) -> PASS")
 
 
+def test_factorial_4way_and_independent_pillars() -> None:
+    rng = np.random.default_rng(1024)
+    D, F, P = 64, 32, 4
+
+    # 1. Exact 4! = 24 symmetric-group basis
+    pos_oh, adj = build_factorial_basis(P)
+    assert pos_oh.shape == (24, P, P) and adj.shape == (24, P, P)
+    pos_np = np.asarray(pos_oh)
+    adj_np = np.asarray(adj)
+    # Every permutation is a valid permutation matrix (row sums == col sums == 1) and all 24 are distinct
+    assert np.allclose(pos_np.sum(axis=1), 1.0) and np.allclose(pos_np.sum(axis=2), 1.0)
+    unique_perms = {tuple(int(np.argmax(pos_np[k, r])) for r in range(P)) for k in range(24)}
+    assert len(unique_perms) == 24
+    # Every directed chain a0->a1->a2->a3 has exactly P-1 = 3 edges (normalized to sum 1.0) and zero self-loops
+    assert np.allclose(np.einsum("kii->k", adj_np), 0.0)
+    assert np.all((adj_np > 0).sum(axis=(1, 2)) == (P - 1))
+    assert np.allclose(adj_np.sum(axis=(1, 2)), 1.0)
+
+    # 2. Distillation trains 4! factorial params + independent solo & orthogonality capabilities
+    class _DummyShared(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(D, F, bias=False)
+            self.up_proj = nn.Linear(D, F, bias=False)
+            self.down_proj = nn.Linear(F, D, bias=False)
+
+        def __call__(self, x):
+            return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    orig = SimpleNamespace(
+        layer_idx=0,
+        num_experts=P,
+        top_k=2,
+        gate=nn.Linear(D, P, bias=False),
+        shared_expert=_DummyShared(),
+        shared_expert_gate=nn.Linear(D, 1, bias=False),
+    )
+    orig.gate.weight = mx.array(rng.standard_normal((P, D)).astype(np.float32) * 0.05)
+    wg = mx.array(rng.standard_normal((P, F, D)).astype(np.float32) * 0.08)
+    wu = mx.array(rng.standard_normal((P, F, D)).astype(np.float32) * 0.08)
+    wd = mx.array(rng.standard_normal((P, D, F)).astype(np.float32) * 0.08)
+    dm = _Differentiable4P1MoE(
+        orig,
+        wg,
+        wu,
+        wd,
+        lora_rank=8,
+        shared_lora_rank=0,
+        knowledge_first=True,
+        quant_bits="4p1",
+        adaptive_k=True,
+        coord_top_p=0.85,
+        coord_min_k=1,
+        coord_max_k=4,
+        interlinked=True,
+        factorial_routing=True,
+        independent_pillars=True,
+        max_loops=3,
+        loop_threshold=0.75,
+        loop_tol=0.01,
+    )
+    x_in = mx.array(rng.standard_normal((1, 20, D)).astype(np.float32))
+    y_tgt = mx.array(rng.standard_normal((1, 20, D)).astype(np.float32) * 0.5)
+    init_l, final_l = distill_single_layer_moe(
+        dm, x_in, y_tgt, steps=18, lr=5e-3, indep_solo_weight=0.15, indep_ortho_weight=0.05
+    )
+    assert final_l < init_l * 0.85, f"Expected 4! independent distillation drop, got {init_l:.4f} -> {final_l:.4f}"
+    assert dm.perm_gate is not None and dm.link_mix_gate is not None
+    mx.eval(
+        dm.perm_gate.weight,
+        dm.link_mix_gate.weight,
+        dm.indep_gate_logits,
+        dm.perm_rank_logits,
+        dm.factorial_strength,
+    )
+    assert float(mx.max(mx.abs(dm.perm_gate.weight)).item()) > 1e-4, "perm_gate must learn on below-threshold tokens"
+    assert float(mx.max(mx.abs(dm.indep_gate_logits)).item()) > 1e-4, "indep_gate_logits must learn"
+
+    # 3. Runtime FastSlab4P1MoE: threshold-gated 4! early-exit + sync/GPU/prefill parity + standalone pillars
+    with tempfile.TemporaryDirectory() as tmp:
+        pack_path = Path(tmp) / "experts_4p1bit_k16.bin"
+        wg_m, wu_m, wd_m = dm.merged_pillar_weights()
+        mx.eval(wg_m, wu_m, wd_m, dm.pillar_scale)
+        experts_4 = [
+            (
+                np.asarray(wg_m[p], dtype=np.float32),
+                np.asarray(wu_m[p], dtype=np.float32),
+                (np.asarray(wd_m[p], dtype=np.float32) * float(dm.pillar_scale[p].item())).astype(np.float32),
+            )
+            for p in range(P)
+        ]
+        _write_4p1_pack(pack_path, experts_4)
+        store = Q4P1SSDStore(pack_path)
+        try:
+            rt_orig = SimpleNamespace(
+                layer_idx=0,
+                num_experts=P,
+                gate=dm.gate,
+                top_k=2,
+                shared_expert=dm.shared_expert,
+                shared_expert_gate=dm.shared_expert_gate,
+            )
+            rt = FastSlab4P1MoE(
+                rt_orig,
+                0,
+                P,
+                store,
+                knowledge_first=True,
+                adaptive_k=True,
+                coord_top_p=0.85,
+                coord_min_k=1,
+                coord_max_k=4,
+                interlinked=True,
+                max_loops=3,
+                loop_threshold=0.75,
+                loop_tol=0.01,
+                pillar_link=dm.pillar_link,
+                loop_scales=dm.loop_scales,
+                loop_feedback=dm.loop_feedback,
+                factorial_routing=True,
+                perm_gate_weight=dm.perm_gate.weight,
+                perm_rank_logits=dm.perm_rank_logits,
+                indep_gate_logits=dm.indep_gate_logits,
+                link_mix_gate_weight=dm.link_mix_gate.weight,
+                factorial_strength=dm.factorial_strength,
+            )
+            rt.max_slab_experts = P
+            rt._ensure_loaded([0, 1, 2, 3], into_slab=True)
+
+            # Build exact dequantized reference dm_q so runtime vs differentiable parity is verified to < 2e-3!
+            dq = [dequantize_expert_slot(store, p) for p in range(P)]
+            dm_q = _Differentiable4P1MoE(
+                rt_orig,
+                mx.array(np.stack([t[0] for t in dq], axis=0), dtype=mx.float32),
+                mx.array(np.stack([t[1] for t in dq], axis=0), dtype=mx.float32),
+                mx.array(np.stack([t[2] for t in dq], axis=0), dtype=mx.float32),
+                lora_rank=0,
+                shared_lora_rank=0,
+                knowledge_first=True,
+                quant_bits="none",
+                adaptive_k=True,
+                coord_top_p=0.85,
+                coord_min_k=1,
+                coord_max_k=4,
+                interlinked=True,
+                factorial_routing=True,
+                independent_pillars=True,
+                max_loops=3,
+                loop_threshold=0.75,
+                loop_tol=0.01,
+            )
+            dm_q.pillar_link = dm.pillar_link
+            dm_q.loop_scales = dm.loop_scales
+            dm_q.loop_feedback = dm.loop_feedback
+            assert dm_q.perm_gate is not None and dm_q.link_mix_gate is not None
+            dm_q.perm_gate.weight = dm.perm_gate.weight
+            dm_q.link_mix_gate.weight = dm.link_mix_gate.weight
+            dm_q.perm_rank_logits = dm.perm_rank_logits
+            dm_q.indep_gate_logits = dm.indep_gate_logits
+            dm_q.factorial_strength = dm.factorial_strength
+
+            # Wrap perm_gate to prove physical skip when direct +1 -> 4 already hits threshold!
+            perm_calls = [0]
+            orig_pg = rt.perm_gate
+
+            def _counting_pg(inp):
+                perm_calls[0] += 1
+                return orig_pg(inp)
+
+            rt.perm_gate = _counting_pg  # type: ignore[assignment]
+
+            # Case A: Low-confidence token -> MUST trigger 4! factorial coordination
+            x_hard = mx.array(rng.standard_normal((1, 1, D)).astype(np.float16))
+            rt.reset_stats()
+            perm_calls[0] = 0
+            y_hard_sync = rt(x_hard)
+            mx.eval(y_hard_sync)
+            assert rt.factorial_triggered >= 1 and perm_calls[0] >= 1, (
+                f"Low-confidence token must trigger 4! (triggered={rt.factorial_triggered}, calls={perm_calls[0]})"
+            )
+
+            # Zero-sync GPU & differentiable parity on hard token (4! active)
+            rt._spec_active = True
+            rt._spec_record = None
+            y_hard_gpu = rt(x_hard)
+            mx.eval(y_hard_gpu)
+            rt._spec_active = False
+            y_hard_dmq = dm_q(x_hard.astype(mx.float32))
+            mx.eval(y_hard_dmq)
+            assert np.allclose(
+                np.asarray(y_hard_sync, dtype=np.float32),
+                np.asarray(y_hard_gpu, dtype=np.float32),
+                atol=2e-3,
+            ), "4! sync vs zero-sync GPU parity failed on hard token"
+            assert np.allclose(
+                np.asarray(y_hard_sync, dtype=np.float32),
+                np.asarray(y_hard_dmq, dtype=np.float32),
+                atol=2e-3,
+            ), "4! runtime vs differentiable parity failed on hard token"
+
+            # Case B: High-confidence token where direct +1 Knowledge -> 4 Pillars hits loop_threshold
+            # -> MUST SKIP 4! completely (0 perm_gate calls, 1 loop!)
+            saved_gate_w = rt.gate.weight
+            sharp_w = mx.zeros((P, D), dtype=mx.float32)
+            sharp_w[0] = 6.0
+            rt.gate.weight = sharp_w
+            dm_q.gate.weight = sharp_w
+            x_easy = mx.ones((1, 1, D), dtype=mx.float16)
+            rt.reset_stats()
+            perm_calls[0] = 0
+            y_easy_sync = rt(x_easy)
+            mx.eval(y_easy_sync)
+            assert rt.factorial_skipped == 1 and rt.factorial_triggered == 0 and perm_calls[0] == 0, (
+                f"Confident token must bypass 4! completely (skipped={rt.factorial_skipped}, "
+                f"triggered={rt.factorial_triggered}, perm_calls={perm_calls[0]})"
+            )
+            assert rt.coord_loops_total == 1, f"Confident token must exit in 1 loop, got {rt.coord_loops_total}"
+
+            # Zero-sync GPU & differentiable parity on threshold-bypassed easy token
+            rt._spec_active = True
+            rt._spec_record = None
+            y_easy_gpu = rt(x_easy)
+            mx.eval(y_easy_gpu)
+            rt._spec_active = False
+            y_easy_dmq = dm_q(x_easy.astype(mx.float32))
+            mx.eval(y_easy_dmq)
+            assert np.allclose(
+                np.asarray(y_easy_sync, dtype=np.float32),
+                np.asarray(y_easy_gpu, dtype=np.float32),
+                atol=2e-3,
+            ), "Threshold-bypassed sync vs GPU parity failed"
+            assert np.allclose(
+                np.asarray(y_easy_sync, dtype=np.float32),
+                np.asarray(y_easy_dmq, dtype=np.float32),
+                atol=2e-3,
+            ), "Threshold-bypassed runtime vs differentiable parity failed"
+
+            # Case C: Mixed prefill (1 easy + 1 hard token) skips 4! on easy token and runs 4! ONLY on hard token!
+            rt.gate.weight = saved_gate_w
+            dm_q.gate.weight = saved_gate_w
+            g0 = saved_gate_w[0]
+            x_conf_vec = (g0 / (mx.sqrt(mx.sum(g0 * g0)) + 1e-6) * 20.0).reshape(1, 1, D).astype(mx.float16)
+            x_mix = mx.concatenate([x_conf_vec, x_hard], axis=1)
+            rt.reset_stats()
+            y_mix_pre = rt(x_mix)
+            mx.eval(y_mix_pre)
+            assert rt.factorial_skipped >= 1 and rt.factorial_triggered >= 1, (
+                f"Mixed prefill must skip 4! on confident tokens and run 4! on hard tokens "
+                f"(skipped={rt.factorial_skipped}, triggered={rt.factorial_triggered})"
+            )
+            assert np.allclose(
+                np.asarray(y_hard_sync, dtype=np.float32),
+                np.asarray(y_mix_pre[:, 1:2, :], dtype=np.float32),
+                atol=2e-3,
+            ), "Mixed prefill hard-token output must match 1-tok sync"
+
+            # Case D: Every one of the 4 pillars can execute independently (1-tok AND batched) matching dm_q!
+            for p in range(P):
+                y_ind_1 = rt.run_independent_pillar(p, x_hard, include_knowledge=True)
+                y_ind_dm = dm_q.forward_independent_pillar(p, x_hard.astype(mx.float32), include_knowledge=True)
+                mx.eval(y_ind_1, y_ind_dm)
+                assert np.allclose(
+                    np.asarray(y_ind_1, dtype=np.float32),
+                    np.asarray(y_ind_dm, dtype=np.float32),
+                    atol=2e-3,
+                ), f"Independent pillar {p} 1-tok parity failed"
+                y_ind_b = rt.run_independent_pillar(p, x_mix, include_knowledge=False)
+                mx.eval(y_ind_b)
+                assert y_ind_b.shape == x_mix.shape
+        finally:
+            store.close()
+
+    # 4. E2E checkpoint save writes all 4! tensors & config metadata cleanly
+    with tempfile.TemporaryDirectory() as tmp:
+        src_dir = Path(tmp) / "src"
+        dst_dir = Path(tmp) / "dst"
+        src_dir.mkdir()
+        num_e = 8
+        (src_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen3_moe",
+                    "hidden_size": D,
+                    "moe_intermediate_size": F,
+                    "shared_expert_intermediate_size": F,
+                    "num_hidden_layers": 1,
+                    "num_experts": num_e,
+                    "num_experts_per_tok": 2,
+                }
+            )
+        )
+        dense = {
+            "model.layers.0.mlp.gate.weight": mx.array(rng.standard_normal((num_e, D)).astype(np.float32) * 0.05),
+            "model.layers.0.mlp.shared_expert.gate_proj.weight": mx.array(rng.standard_normal((F, D)).astype(np.float32) * 0.05),
+            "model.layers.0.mlp.shared_expert.up_proj.weight": mx.array(rng.standard_normal((F, D)).astype(np.float32) * 0.05),
+            "model.layers.0.mlp.shared_expert.down_proj.weight": mx.array(rng.standard_normal((D, F)).astype(np.float32) * 0.05),
+        }
+        mx.save_safetensors(str(src_dir / "dense_weights.safetensors"), dense)
+        _write_4p1_pack(
+            src_dir / "experts_4p1bit_k16.bin",
+            [
+                (
+                    rng.standard_normal((F, D)).astype(np.float32) * 0.05,
+                    rng.standard_normal((F, D)).astype(np.float32) * 0.05,
+                    rng.standard_normal((D, F)).astype(np.float32) * 0.05,
+                )
+                for _ in range(num_e)
+            ],
+        )
+        dom = rng.uniform(0.1, 1.0, size=(1, num_e, P))
+        prof = RoutingProfile(
+            domain_mass=dom,
+            total_mass=dom.sum(axis=-1),
+            coact_counts=np.zeros((1, num_e, num_e), dtype=np.float64),
+            domain_names=("reasoning_logic", "code_math", "world_facts", "language_synthesis"),
+        )
+        res = FourPlusOneCompressor().compress(
+            src_dir,
+            dst_dir,
+            PillarCompressionConfig(num_pillars=P, top_k=2, output_bits="4p1", use_calibration=False),
+            routing_profile=prof,
+        )
+        assert res.factorial_routing and res.num_factorial_paths == 24 and res.independent_pillars
+        saved_cfg = json.loads((dst_dir / "config.json").read_text())["nplus1_knowledge_first"]
+        assert saved_cfg["factorial_routing"] is True
+        assert saved_cfg["num_factorial_paths"] == 24
+        assert saved_cfg["factorial_early_exit"] is True
+        assert saved_cfg["independent_pillars"] is True
+        saved_dense = mx.load(str(dst_dir / "dense_weights.safetensors"))
+        assert saved_dense["model.layers.0.mlp.perm_gate.weight"].shape == (24, D)
+        assert saved_dense["model.layers.0.mlp.link_mix_gate.weight"].shape == (1, D)
+        assert saved_dense["model.layers.0.mlp.perm_rank_logits"].shape == (P,)
+        assert saved_dense["model.layers.0.mlp.indep_gate_logits"].shape == (P,)
+        assert saved_dense["model.layers.0.mlp.factorial_strength"].shape == (1,)
+
+    print(
+        f"11. 4! (24-way) threshold-gated factorial early-exit + independent/coupled 4 pillars "
+        f"({init_l:.4f} -> {final_l:.4f}) -> PASS"
+    )
+
+
 def check_saved_chat(model_dir: Path, bits: str, dense_bits: int) -> None:
     from mlx_lm.generate import stream_generate
     from nplus1_moe import configure_dynamic_slab, load_nplus1_model
@@ -917,6 +1261,7 @@ def main() -> None:
     test_1plus4_and_4plus1_edge_cases()
     test_coordinated_interlinked_loop()
     test_closed_loop_sequential_distillation()
+    test_factorial_4way_and_independent_pillars()
     if args.model_dir is not None:
         check_saved_chat(args.model_dir, args.bits, args.dense_bits)
     print("ALL 4 + 1 PILLAR COMPRESSION TESTS PASSED!")

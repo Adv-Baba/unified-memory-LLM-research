@@ -8,9 +8,10 @@
 
 This repository combines two co-designed architectural patterns:
 
-1. **`1+4` Knowledge-First Coordinated Interlinked Pillar Routing (`4 + 1` MoE Compression):**
-   - Compresses 256-expert MoE layers into **1 always-active `+1` Knowledge Pillar + 4 interlinked specialist pillars** (`Reasoning`, `Code/Math`, `World Facts`, `Synthesis`) via active-first mass-balanced co-activation clustering, neuron alignment, and **closed-loop sequential STE distillation** (`_ste_q4p1` / `_ste_q16p1`) with a **64 MB streaming safetensors patcher** (`0.06 GB` save RAM even on 44 GB BF16 PLE checkpoints).
-   - At runtime, the **`+1` Knowledge Pillar runs first** and drives an `@mx.compile` coordinator gate `gate(x_cur + k_out)` that dynamically activates **`1..4` interlinked pillars** (`w_linked = probs @ (I + 0.5·tanh(L_off))`) and iterates up to 3 refinement loops until confidence (`conf >= loop_threshold`) or state convergence (`||dy||/||y|| < loop_tol`), with hardware zero-weight Metal skipping on inactive loops.
+1. **`1+4` Knowledge-First Threshold-Gated `4!` (`24`-Way) Factorial & Independent/Interlinked Pillar Routing (`4 + 1` MoE Compression):**
+   - Compresses 256-expert MoE layers into **1 always-active `+1` Knowledge Pillar + 4 independently capable, internally interlinked specialist pillars** (`Reasoning`, `Code/Math`, `World Facts`, `Synthesis`) via active-first mass-balanced co-activation clustering, neuron alignment, and **closed-loop sequential STE distillation** (`_ste_q4p1` / `_ste_q16p1`) with independent solo (`solo_loss`) + pillar orthogonality (`ortho_loss`) regularization and a **64 MB streaming safetensors patcher** (`0.06 GB` save RAM even on 44 GB BF16 PLE checkpoints).
+   - At runtime, the **`+1` Knowledge Pillar runs first** and evaluates the fast direct `+1 -> 4` gate `gate(x_cur + k_out)`. **Threshold-Gated `4!` Early-Exit:** whenever direct `+1 -> 4` already satisfies `conf_direct >= loop_threshold`, the full **`4! = 24`-way symmetric-group (`S_4`) factorial expansion** (`perm_gate` + dynamic chain coupling) is **bypassed completely** and generation exits in 1 pass; only ambiguous/hard tokens below `loop_threshold` escalate into all `4! = 24` ordered pathways and iterative refinement loops (up to `max_loops`), with hardware zero-weight Metal skipping on inactive loops.
+   - **Independent Capability + Internal Interconnection:** every pillar preserves standalone capability (`w_total = gamma * probs + sigma(link_mix) * (probs @ L_off)`, plus standalone `run_independent_pillar(pillar_idx, x)` execution) alongside learned static + `4!`-conditioned inter-pillar coupling.
    - **Hybrid Water-Filling Slab (`14L 1+4 + 26L Escaped`):** keeps all 14 compressed `1+4` layers **100% resident** (`0.25 GB` in `4+1` / `0.76 GB` in `16+1`) and flows all remaining unified memory budget to the 26 escaped 256-expert layers (including PLE, arithmetic, and algebra anchor layers).
 2. **`N+1`-Bit True/False Sorted Sparse Quantization (`2+1`, `3+1`, `4+1`, `16+1`) + Next-Gen Fused Kernels:**
    - **Fused Metal SRAM & Half16 Kernels (`M1–M6+`):** cooperative `threadgroup half x_sh[K_SH]` SRAM caching in gate+up (**`1.44×`** on sparse `1+4` pillars), 2-rows-per-simdgroup (16 lanes/row) Half16 down-projection for `d_ff <= 512` (**`1.31×`**, 100% SIMD occupancy across escaped layers), barrier-free L1 down-projection for `d_ff = 2048`, and periodic Metal cache flush every 256 tokens during long generations.
@@ -59,25 +60,30 @@ This repository combines two co-designed architectural patterns:
 
 ## How the `1+4` & `N+1` Design Patterns Work Together
 
-### A. `1+4` Knowledge-First Coordinated Interlinked Pillar Pattern
+### A. `1+4` Knowledge-First Threshold-Gated `4!` (`24`-Way) & Independent/Interlinked Pillar Pattern
 
-Every compressed MoE layer replaces 256 fragmented routed experts with **1 always-active `+1` Knowledge Pillar** and **4 wide (`d_ff = 2048`), interlinked specialist pillars**:
+Every compressed MoE layer replaces 256 fragmented routed experts with **1 always-active `+1` Knowledge Pillar** and **4 wide (`d_ff = 2048`), independently capable & internally interlinked specialist pillars**:
 
 ```text
 x_cur ──► [+1 Knowledge Pillar (always active)] ──► k_out
                         │
-                        ▼  Coordinator Gate (@mx.compile)
-            logits = gate(x_cur + k_out)
-            probs, conf = adaptive_top_p(logits, top_p=0.80, k in 1..4)
+                        ▼  Stage 1: Fast Direct +1 -> 4 Check (@mx.compile)
+            direct_logits = gate(x_cur + k_out)
+            probs_d, conf_d = adaptive_top_p(direct_logits, k in 1..4)
                         │
-                        ▼  Inter-Pillar Coupling Matrix L = I + 0.5*tanh(off_diag)
-            w_linked = probs @ L    ──►  4 Specialist Pillars (P0..P3)
-                        │
-                        ▼  Iterative Convergence Loop (r = 1..max_loops)
+        ┌───────────────┴───────────────────────────────┐
+        │ conf_d >= loop_threshold (FAST PATH)          │ conf_d < loop_threshold (ESCALATE TO 4!)
+        ▼  SKIP 4! (0 perm_gate compute, 1 loop!)       ▼  Stage 2: 4! = 24-Way S_4 Factorial Routing
+   w = gamma*probs_d + mix*(probs_d @ L_static)    q_perm = softmax(perm_gate(x_cur + k_out))   [24 paths]
+                                                   logits_f = direct_logits + 0.5*(q_perm @ perm_prios)
+                                                   L_off = L_static + beta*(q_perm @ perm_adj)  [a0->a1->a2->a3]
+                                                   w = gamma*probs_f + mix*(probs_f @ L_off)
+        └───────────────┬───────────────────────────────┘
+                        ▼  Independent + Interlinked 4 Pillars (P0..P3, also runnable standalone)
             if conf >= loop_threshold or ||dy||/||y|| < loop_tol:
                 return y_routed + k_out   (remaining loops skipped in Metal!)
             else:
-                x_cur = x + fb * y_routed  ──► repeat
+                x_cur = x + fb * y_routed  ──► repeat (up to max_loops)
 ```
 
 ### B. `N+1`-Bit True/False Sorted Sparse Quantization (`2+1`, `3+1`, `4+1`, `16+1`)

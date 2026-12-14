@@ -101,6 +101,28 @@ def main() -> None:
         help="Disable 4-pillar interlinking and iterative threshold loop",
     )
     parser.add_argument(
+        "--no-factorial-routing",
+        action="store_true",
+        help="Disable threshold-gated 4! (24-way) Knowledge-to-Pillar factorial coordination",
+    )
+    parser.add_argument(
+        "--no-independent-pillars",
+        action="store_true",
+        help="Disable independent-pillar solo + orthogonality distillation objectives",
+    )
+    parser.add_argument(
+        "--indep-solo-weight",
+        type=float,
+        default=0.15,
+        help="Auxiliary distillation weight ensuring each pillar can act independently on its top-1 tokens (default: 0.15)",
+    )
+    parser.add_argument(
+        "--indep-ortho-weight",
+        type=float,
+        default=0.05,
+        help="Auxiliary distillation weight encouraging distinct capabilities across the 4 pillars (default: 0.05)",
+    )
+    parser.add_argument(
         "--max-loops",
         type=int,
         default=3,
@@ -161,6 +183,10 @@ def main() -> None:
         coord_min_k=args.coord_min_k,
         coord_max_k=args.coord_max_k,
         interlinked=not args.no_interlinked,
+        factorial_routing=not args.no_factorial_routing,
+        independent_pillars=not args.no_independent_pillars,
+        indep_solo_weight=args.indep_solo_weight,
+        indep_ortho_weight=args.indep_ortho_weight,
         max_loops=args.max_loops,
         loop_threshold=args.loop_threshold,
         loop_tol=args.loop_tol,
@@ -191,7 +217,14 @@ def main() -> None:
     if res.knowledge_first:
         mode_desc = "token-0 Knowledge-only + onward Knowledge -> 4 pillars" if res.knowledge_first_token else "per-layer Knowledge -> 4 pillars"
         coord_desc = f"adaptive {cfg.coord_min_k}..{min(cfg.coord_max_k, res.num_pillars)} (top_p={cfg.coord_top_p})" if res.adaptive_k else f"fixed top-{res.top_k}"
-        loop_desc = f"interlinked (max_loops={res.max_loops}, threshold={res.loop_threshold})" if res.interlinked else "single-pass"
+        loop_desc = (
+            f"interlinked (max_loops={res.max_loops}, threshold={res.loop_threshold}"
+            + (f", 4!={res.num_factorial_paths}-way threshold-gated" if res.factorial_routing else "")
+            + (", independent+coupled" if res.independent_pillars else "")
+            + ")"
+            if res.interlinked
+            else "single-pass"
+        )
         print(f"  routing     : 1+4 Knowledge-First ({mode_desc}) | {coord_desc} | {loop_desc}")
         if res.kl_steps == 0:
             print(

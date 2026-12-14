@@ -139,7 +139,7 @@ def load_nplus1_vlm(
                     )
                     esc_pos += 1
                 else:
-                    pl_w, ls_w, fb_w = _extract_layer_loop_params(dense_w, i)
+                    lp = _extract_layer_loop_params(dense_w, i)
                     m = cls(
                         layer.mlp,
                         i,
@@ -159,9 +159,15 @@ def load_nplus1_vlm(
                         max_loops=kf_max_loops,
                         loop_threshold=kf_loop_threshold,
                         loop_tol=kf_loop_tol,
-                        pillar_link=pl_w,
-                        loop_scales=ls_w,
-                        loop_feedback=fb_w,
+                        pillar_link=lp["pillar_link"],
+                        loop_scales=lp["loop_scales"],
+                        loop_feedback=lp["loop_feedback"],
+                        factorial_routing=bool(kf_cfg.get("factorial_routing", lp["perm_gate_weight"] is not None)),
+                        perm_gate_weight=lp["perm_gate_weight"],
+                        perm_rank_logits=lp["perm_rank_logits"],
+                        indep_gate_logits=lp["indep_gate_logits"],
+                        link_mix_gate_weight=lp["link_mix_gate_weight"],
+                        factorial_strength=lp["factorial_strength"],
                     )
                     comp_pos += 1
             layer.mlp = m

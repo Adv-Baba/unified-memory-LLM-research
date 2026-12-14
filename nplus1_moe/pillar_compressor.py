@@ -47,6 +47,7 @@ from mlx.utils import tree_flatten, tree_map
 import numpy as np
 
 from .converters.encoders import EncoderRegistry
+from .moe_runtime import build_factorial_basis
 from .knowledge_pillar import (
     KnowledgePillarBuilder,
     KnowledgePillarConfig,
@@ -147,6 +148,10 @@ class PillarCompressionConfig:
     coord_min_k: int = 1  # Minimum active pillars per token in adaptive 1+4 coordination
     coord_max_k: int = 4  # Maximum active pillars per token (up to all 4 pillars at once)
     interlinked: bool = True  # True = all 4 pillars interlinked via learned (4, 4) coupling matrix + feedback
+    factorial_routing: bool = True  # True = +1 Knowledge coordinates 4 pillars across all 4! = 24 ordered pathways (threshold-gated early-exit when direct +1 -> 4 meets loop_threshold)
+    independent_pillars: bool = True  # True = dual-path independent capability + internal interconnection (with solo + orthogonality distillation losses)
+    indep_solo_weight: float = 0.15  # Auxiliary weight training each pillar to reconstruct its top-1 tokens independently
+    indep_ortho_weight: float = 0.05  # Auxiliary weight encouraging distinct, non-redundant capabilities across the 4 pillars
     max_loops: int = 3  # Max iterative refinement loops across interlinked pillars until threshold is met
     loop_threshold: float = 0.75  # Coordinator confidence threshold to stop looping early (easy tokens exit in 1 loop)
     loop_tol: float = 0.05  # Relative residual delta tolerance for early loop convergence on r >= 1
@@ -203,6 +208,9 @@ class PillarCompressionResult:
     knowledge_first_token: bool = False
     adaptive_k: bool = False
     interlinked: bool = False
+    factorial_routing: bool = False
+    num_factorial_paths: int = 0
+    independent_pillars: bool = False
     max_loops: int = 1
     loop_threshold: float = 0.75
     closed_loop_distill: bool = False
@@ -903,7 +911,7 @@ def build_pillar_link_matrix(pillar_link: mx.array) -> mx.array:
 
 
 class _Differentiable4P1MoE(nn.Module):
-    """100% differentiable dense-MLX 1+4 / 4+1 MoE with coordinated 1..4 routing, interlinking & iterative loops."""
+    """100% differentiable dense-MLX 1+4 / 4+1 MoE with threshold-gated 4! coordination, independent pillars & loops."""
 
     def __init__(
         self,
@@ -921,6 +929,8 @@ class _Differentiable4P1MoE(nn.Module):
         coord_min_k: int = 1,
         coord_max_k: int | None = None,
         interlinked: bool = False,
+        factorial_routing: bool = False,
+        independent_pillars: bool = False,
         max_loops: int = 1,
         loop_threshold: float = 0.75,
         loop_tol: float = 0.05,
@@ -975,6 +985,11 @@ class _Differentiable4P1MoE(nn.Module):
             else max(self.coord_min_k, min(int(coord_max_k), self.num_experts))
         )
         self.interlinked = bool(interlinked)
+        self.num_factorial_paths = math.factorial(self.num_experts) if 2 <= self.num_experts <= 5 else 0
+        self.factorial_routing = bool(
+            factorial_routing and self.interlinked and self.num_factorial_paths > 0
+        )
+        self.independent_pillars = bool(independent_pillars)
         self.max_loops = max(1, int(max_loops)) if self.interlinked else 1
         self.loop_threshold = float(loop_threshold)
         self.loop_tol = float(loop_tol)
@@ -1003,6 +1018,49 @@ class _Differentiable4P1MoE(nn.Module):
             self.loop_feedback = init_fb.reshape(1).astype(mx.float32)
         else:
             self.loop_feedback = mx.array([0.25], dtype=mx.float32)
+
+        # 4! (24-way) threshold-gated Knowledge-to-Pillar factorial coordinator + independent/interconnected dual path
+        self.perm_gate: nn.Linear | None = None
+        self.link_mix_gate: nn.Linear | None = None
+        self._perm_pos_oh: mx.array | None = None
+        self._perm_adj_flat: mx.array | None = None
+        if self.factorial_routing:
+            d_in = int(self.gate.weight.shape[-1])
+            n_perm = self.num_factorial_paths
+            self.perm_gate = nn.Linear(d_in, n_perm, bias=False)
+            orig_pg = getattr(orig_moe, "perm_gate", None)
+            if orig_pg is not None and hasattr(orig_pg, "weight") and orig_pg.weight.shape == (n_perm, d_in):
+                self.perm_gate.weight = orig_pg.weight.astype(mx.float32)
+            else:
+                self.perm_gate.weight = mx.zeros((n_perm, d_in), dtype=mx.float32)
+
+            self.link_mix_gate = nn.Linear(d_in, 1, bias=False)
+            orig_lm = getattr(orig_moe, "link_mix_gate", None)
+            if orig_lm is not None and hasattr(orig_lm, "weight") and orig_lm.weight.shape == (1, d_in):
+                self.link_mix_gate.weight = orig_lm.weight.astype(mx.float32)
+            else:
+                self.link_mix_gate.weight = mx.zeros((1, d_in), dtype=mx.float32)
+
+            init_pr = getattr(orig_moe, "perm_rank_logits", None)
+            if init_pr is not None and init_pr.shape == (self.num_experts,):
+                self.perm_rank_logits = init_pr.astype(mx.float32)
+            else:
+                self.perm_rank_logits = mx.linspace(1.0, -1.0, self.num_experts, dtype=mx.float32)
+
+            init_ig = getattr(orig_moe, "indep_gate_logits", None)
+            if init_ig is not None and init_ig.shape == (self.num_experts,):
+                self.indep_gate_logits = init_ig.astype(mx.float32)
+            else:
+                self.indep_gate_logits = mx.zeros((self.num_experts,), dtype=mx.float32)
+
+            init_fs = getattr(orig_moe, "factorial_strength", None)
+            if init_fs is not None and init_fs.size == 1:
+                self.factorial_strength = init_fs.reshape(1).astype(mx.float32)
+            else:
+                self.factorial_strength = mx.array([0.0], dtype=mx.float32)
+
+            self._perm_pos_oh, perm_adj = build_factorial_basis(self.num_experts)
+            self._perm_adj_flat = perm_adj.reshape(n_perm, self.num_experts * self.num_experts)
 
         # Lightweight LoRA adapters on all P routed pillars (folded back into base weights before packing)
         self.has_pillar_lora = False
@@ -1062,29 +1120,87 @@ class _Differentiable4P1MoE(nn.Module):
             probs = p_full
         return probs, conf
 
-    def _eval_pillars(
+    def _eval_all_pillars(
         self,
         x_step: mx.array,
-        probs: mx.array,
         wg_eff: mx.array,
         wu_eff: mx.array,
         wd_eff: mx.array,
-        link_mat: mx.array | None,
-    ) -> mx.array:
-        # Apply inter-pillar coupling via linear weight transformation w_linked = probs @ L
-        # (mathematically exact because pillar_scale is applied to each pillar output before L).
-        w_eff = (probs @ link_mat) if link_mat is not None else probs
+    ) -> list[mx.array]:
         x_w = x_step.astype(wg_eff.dtype)
-        y_step = mx.zeros_like(x_step, dtype=mx.float32)
+        outs: list[mx.array] = []
         for p in range(self.num_experts):
             g = x_w @ wg_eff[p].T
             u = x_w @ wu_eff[p].T
             h = nn.silu(g) * u
-            y_p = (h @ wd_eff[p].T).astype(mx.float32) * self.pillar_scale[p]
-            y_step = y_step + y_p * w_eff[..., p : p + 1]
-        return y_step
+            outs.append((h @ wd_eff[p].T).astype(mx.float32) * self.pillar_scale[p])
+        return outs
 
-    def __call__(self, x: mx.array, first_token_mask: mx.array | None = None) -> mx.array:
+    def _compute_coord_weights(
+        self, route_in: mx.array, link_mat: mx.array | None
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Threshold-gated 4! (24-way) Knowledge-to-Pillar weights + independent/interconnected dual path.
+
+        If direct +1 Knowledge -> 4 Pillars already meets `conf_d >= loop_threshold`, the 4! expansion
+        is bypassed (exact mathematical parity with runtime early-exit).
+        """
+        if self.factorial_routing and self.perm_gate is not None and self.link_mix_gate is not None:
+            P = self.num_experts
+            base_logits = self.gate(route_in).astype(mx.float32)
+            probs_d, conf_d = self._route_probs(base_logits)
+            eye = mx.eye(P, dtype=mx.float32)
+            static_link_off = mx.tanh(self.pillar_link.astype(mx.float32)) * 0.5 * (1.0 - eye)
+            indep_gain = 2.0 * mx.sigmoid(self.indep_gate_logits)
+            link_mix = mx.sigmoid(self.link_mix_gate(route_in).astype(mx.float32))
+            w_direct = probs_d * indep_gain + link_mix * (probs_d @ static_link_off)
+            need_fact = conf_d < self.loop_threshold
+
+            q_perm = mx.softmax(self.perm_gate(route_in).astype(mx.float32), axis=-1)
+            rank_w = mx.softmax(self.perm_rank_logits, axis=-1)
+            perm_prios = self._perm_pos_oh @ rank_w  # type: ignore[operator]
+            logits_f = base_logits + 0.5 * (q_perm @ perm_prios)
+            probs_f, conf_f = self._route_probs(logits_f)
+            dyn_adj = (q_perm @ self._perm_adj_flat).reshape(*q_perm.shape[:-1], P, P)  # type: ignore[operator]
+            fact_beta = 0.5 * mx.sigmoid(self.factorial_strength[0])
+            link_off_f = static_link_off + fact_beta * dyn_adj
+            w_fact = probs_f * indep_gain + link_mix * mx.sum(probs_f[..., :, None] * link_off_f, axis=-2)
+
+            probs = mx.where(need_fact[..., None], probs_f, probs_d)
+            w_eff = mx.where(need_fact[..., None], w_fact, w_direct)
+            conf = mx.where(need_fact, conf_f, conf_d)
+            return probs, w_eff, conf
+
+        logits = self.gate(route_in)
+        probs, conf = self._route_probs(logits)
+        w_eff = (probs @ link_mat) if link_mat is not None else probs
+        return probs, w_eff, conf
+
+    def forward_independent_pillar(
+        self, pillar_idx: int, x: mx.array, *, include_knowledge: bool = True
+    ) -> mx.array:
+        """Execute a single pillar independently (matches `FastSlab*.run_independent_pillar`)."""
+        p = int(pillar_idx)
+        orig_dtype = x.dtype
+        wg_eff, wu_eff, wd_eff = self.merged_pillar_weights()
+        if self.quant_bits == "4p1":
+            wg_eff, wu_eff, wd_eff = _ste_q4p1(wg_eff), _ste_q4p1(wu_eff), _ste_q4p1(wd_eff)
+        elif self.quant_bits == "16p1":
+            wg_eff, wu_eff, wd_eff = _ste_q16p1(wg_eff), _ste_q16p1(wu_eff), _ste_q16p1(wd_eff)
+        x_w = x.astype(wg_eff.dtype)
+        y_p = ((nn.silu(x_w @ wg_eff[p].T) * (x_w @ wu_eff[p].T)) @ wd_eff[p].T).astype(mx.float32) * self.pillar_scale[p]
+        if self.factorial_routing:
+            y_p = y_p * (2.0 * mx.sigmoid(self.indep_gate_logits[p]))
+        if include_knowledge and self.shared_expert is not None:
+            y_p = y_p + self._compute_shared(x).astype(mx.float32)
+        return y_p.astype(orig_dtype)
+
+    def __call__(
+        self,
+        x: mx.array,
+        first_token_mask: mx.array | None = None,
+        *,
+        return_aux: bool = False,
+    ) -> mx.array | tuple[mx.array, list[mx.array], mx.array, mx.array | None]:
         orig_dtype = x.dtype
         k_out: mx.array | None = None
         if self.knowledge_first and self.shared_expert is not None:
@@ -1100,22 +1216,29 @@ class _Differentiable4P1MoE(nn.Module):
             wu_eff = _ste_q16p1(wu_eff)
             wd_eff = _ste_q16p1(wd_eff)
 
-        link_mat = build_pillar_link_matrix(self.pillar_link) if self.interlinked else None
+        link_mat = build_pillar_link_matrix(self.pillar_link) if (self.interlinked and not self.factorial_routing) else None
         fb_gain = mx.clip(self.loop_feedback[0], 0.0, 0.5) if self.interlinked else mx.array(0.0, dtype=mx.float32)
 
         x_cur = x.astype(mx.float32)
         y_routed = mx.zeros_like(x, dtype=mx.float32)
         active_mask: mx.array | None = None
+        y_pillars_r0: list[mx.array] = []
+        probs_r0: mx.array | None = None
 
         for r in range(self.max_loops):
             route_in = (x_cur + k_out.astype(mx.float32)) if k_out is not None else x_cur
-            logits = self.gate(route_in)
-            probs, conf = self._route_probs(logits)
-            y_step = self._eval_pillars(x_cur, probs, wg_eff, wu_eff, wd_eff, link_mat)
+            probs, w_eff, conf = self._compute_coord_weights(route_in, link_mat)
+            pillar_outs = self._eval_all_pillars(x_cur, wg_eff, wu_eff, wd_eff)
+            y_step = mx.zeros_like(x_cur, dtype=mx.float32)
+            for p in range(self.num_experts):
+                y_step = y_step + pillar_outs[p] * w_eff[..., p : p + 1]
             step_gain = self.loop_scales[r] if self.interlinked else mx.array(1.0, dtype=mx.float32)
             if r == 0:
                 y_routed = step_gain * y_step
                 active_mask = conf < self.loop_threshold
+                if return_aux:
+                    y_pillars_r0 = pillar_outs
+                    probs_r0 = probs
             else:
                 assert active_mask is not None
                 y_routed = y_routed + mx.where(active_mask[..., None], step_gain * y_step, mx.array(0.0, dtype=mx.float32))
@@ -1136,9 +1259,14 @@ class _Differentiable4P1MoE(nn.Module):
         if k_out is not None:
             y_routed = y_routed + k_out.astype(mx.float32)
         elif self.shared_expert is not None:
-            y_routed = y_routed + self._compute_shared(x).astype(mx.float32)
+            k_out = self._compute_shared(x)
+            y_routed = y_routed + k_out.astype(mx.float32)
 
-        return y_routed.astype(orig_dtype)
+        y_final = y_routed.astype(orig_dtype)
+        if return_aux:
+            assert probs_r0 is not None
+            return y_final, y_pillars_r0, probs_r0, k_out
+        return y_final
 
 
 def _clip_grads(grads: Any, max_norm: float = 1.0) -> Any:
@@ -1162,6 +1290,8 @@ def distill_single_layer_moe(
     prompt_starts: tuple[int, ...] = (0,),
     x_teacher_in: mx.array | None = None,
     closed_loop_weight: float = 0.75,
+    indep_solo_weight: float = 0.15,
+    indep_ortho_weight: float = 0.05,
 ) -> tuple[float, float]:
     """Distill a single `_Differentiable4P1MoE` layer locally against teacher `(x_in, y_teacher)`.
 
@@ -1176,6 +1306,12 @@ def distill_single_layer_moe(
     unfreeze_keys = ["pillar_scale"]
     if dm.interlinked:
         unfreeze_keys.extend(["pillar_link", "loop_scales", "loop_feedback"])
+    if dm.factorial_routing:
+        if dm.perm_gate is not None:
+            dm.perm_gate.unfreeze()
+        if dm.link_mix_gate is not None:
+            dm.link_mix_gate.unfreeze()
+        unfreeze_keys.extend(["perm_rank_logits", "indep_gate_logits", "factorial_strength"])
     if train_pillars and dm.has_pillar_lora:
         unfreeze_keys.extend(
             ["wg_lora_a", "wg_lora_b", "wu_lora_a", "wu_lora_b", "wd_lora_a", "wd_lora_b"]
@@ -1192,9 +1328,18 @@ def distill_single_layer_moe(
     first_mask[starts] = True
     use_blend = x_teacher_in is not None and x_teacher_in.shape == x_in.shape
     w_cl = float(np.clip(closed_loop_weight, 0.0, 1.0))
+    use_indep_aux = bool(dm.independent_pillars and (indep_solo_weight > 0.0 or indep_ortho_weight > 0.0))
 
     def _single_loss(mod: _Differentiable4P1MoE, x_b: mx.array) -> mx.array:
-        y_hat = mod(x_b, first_mask).astype(mx.float32)
+        if use_indep_aux:
+            y_hat_raw, y_pillars_r0, probs_r0, k_out_r0 = mod(x_b, first_mask, return_aux=True)  # type: ignore[misc]
+            y_hat = y_hat_raw.astype(mx.float32)
+        else:
+            y_hat = mod(x_b, first_mask).astype(mx.float32)  # type: ignore[union-attr]
+            y_pillars_r0 = []
+            probs_r0 = None
+            k_out_r0 = None
+
         diff = y_hat - y_tgt
         rel_mse = mx.sum(diff * diff) / y_norm_sq
         dot = mx.sum(y_hat * y_tgt, axis=-1)
@@ -1207,6 +1352,42 @@ def distill_single_layer_moe(
             k_diff = k_only - t_sub
             k_rel = mx.sum(k_diff * k_diff) / (mx.sum(t_sub * t_sub) + 1e-8)
             total = total + 0.15 * k_rel
+
+        if use_indep_aux and y_pillars_r0 and probs_r0 is not None:
+            P = mod.num_experts
+            indep_gain = (
+                2.0 * mx.sigmoid(mod.indep_gate_logits)
+                if mod.factorial_routing
+                else mx.ones((P,), dtype=mx.float32)
+            )
+            # 1) Independent solo capability: top-1 pillar alone (+ Knowledge) must reconstruct y_tgt
+            if indep_solo_weight > 0.0:
+                top1 = mx.stop_gradient(mx.argmax(probs_r0, axis=-1))
+                y_solo = mx.zeros_like(y_tgt, dtype=mx.float32)
+                for p in range(P):
+                    m_p = (top1 == p).astype(mx.float32)[..., None]
+                    y_solo = y_solo + m_p * (y_pillars_r0[p] * indep_gain[p])
+                if k_out_r0 is not None:
+                    y_solo = y_solo + k_out_r0.astype(mx.float32)
+                solo_diff = y_solo - y_tgt
+                solo_loss = mx.sum(solo_diff * solo_diff) / y_norm_sq
+                total = total + float(indep_solo_weight) * solo_loss
+
+            # 2) Pillar diversity / orthogonality: penalize pairwise squared cosine similarity across the 4 pillars
+            if indep_ortho_weight > 0.0 and P > 1:
+                unit_outs = [
+                    yp / mx.sqrt(mx.sum(yp * yp, axis=-1, keepdims=True) + 1e-6)
+                    for yp in y_pillars_r0
+                ]
+                pair_sq = mx.array(0.0, dtype=mx.float32)
+                n_pairs = 0
+                for i in range(P):
+                    for j in range(i + 1, P):
+                        c_ij = mx.sum(unit_outs[i] * unit_outs[j], axis=-1)
+                        pair_sq = pair_sq + mx.mean(c_ij * c_ij)
+                        n_pairs += 1
+                if n_pairs > 0:
+                    total = total + float(indep_ortho_weight) * (pair_sq / n_pairs)
         return total
 
     def _loss_fn(mod: _Differentiable4P1MoE, x_b: mx.array) -> mx.array:
@@ -1332,7 +1513,18 @@ def _patch_safetensors_streaming(
     typed_updates: dict[str, mx.array] = {}
     drop_keys: set[str] = set()
     for k, v in updates.items():
-        if k.endswith((".mlp.pillar_link", ".mlp.loop_scales", ".mlp.loop_feedback")):
+        if k.endswith(
+            (
+                ".mlp.pillar_link",
+                ".mlp.loop_scales",
+                ".mlp.loop_feedback",
+                ".mlp.perm_gate.weight",
+                ".mlp.perm_rank_logits",
+                ".mlp.indep_gate_logits",
+                ".mlp.link_mix_gate.weight",
+                ".mlp.factorial_strength",
+            )
+        ):
             typed_updates[k] = v.astype(mx.float32)
         elif k in src_hdr:
             stem = k.removesuffix(".weight")
@@ -1423,6 +1615,8 @@ def calibrate_4plus1_routers_kl(
     calibration_samples: tuple[tuple[int, ...], ...] = (),
     max_per_prompt: int = 0,
     max_layer_io_tokens: int = 0,
+    indep_solo_weight: float = 0.15,
+    indep_ortho_weight: float = 0.05,
 ) -> tuple[float, float]:
     """Sequential closed-loop (or open-loop) differentiable distillation for 1+4 / 4+1 checkpoints.
 
@@ -1462,6 +1656,8 @@ def calibrate_4plus1_routers_kl(
         kf_coord_min_k = int(kf_cfg.get("coord_min_k", 1))
         kf_coord_max_k = int(kf_cfg.get("coord_max_k", num_pillars))
         kf_interlinked = bool(kf_cfg.get("interlinked", False))
+        kf_factorial = bool(kf_cfg.get("factorial_routing", False))
+        kf_independent = bool(kf_cfg.get("independent_pillars", kf_factorial))
         kf_max_loops = int(kf_cfg.get("max_loops", 1))
         kf_loop_threshold = float(kf_cfg.get("loop_threshold", 0.75))
         kf_loop_tol = float(kf_cfg.get("loop_tol", 0.05))
@@ -1534,6 +1730,8 @@ def calibrate_4plus1_routers_kl(
                     coord_min_k=kf_coord_min_k,
                     coord_max_k=kf_coord_max_k,
                     interlinked=kf_interlinked,
+                    factorial_routing=kf_factorial,
+                    independent_pillars=kf_independent,
                     max_loops=kf_max_loops,
                     loop_threshold=kf_loop_threshold,
                     loop_tol=kf_loop_tol,
@@ -1573,6 +1771,8 @@ def calibrate_4plus1_routers_kl(
                         prompt_starts=prompt_starts,
                         x_teacher_in=x_anchor_arr,
                         closed_loop_weight=closed_loop_weight,
+                        indep_solo_weight=indep_solo_weight,
+                        indep_ortho_weight=indep_ortho_weight,
                     )
                     init_losses.append(l_init)
                     final_losses.append(l_final)
@@ -1618,6 +1818,12 @@ def calibrate_4plus1_routers_kl(
                     dense_updates[f"{prefix}{dm.layer_idx}.mlp.pillar_link"] = dm.pillar_link.astype(mx.float32)
                     dense_updates[f"{prefix}{dm.layer_idx}.mlp.loop_scales"] = dm.loop_scales.astype(mx.float32)
                     dense_updates[f"{prefix}{dm.layer_idx}.mlp.loop_feedback"] = dm.loop_feedback.astype(mx.float32)
+                if dm.factorial_routing and dm.perm_gate is not None and dm.link_mix_gate is not None:
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.perm_gate.weight"] = dm.perm_gate.weight.astype(mx.float32)
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.perm_rank_logits"] = dm.perm_rank_logits.astype(mx.float32)
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.indep_gate_logits"] = dm.indep_gate_logits.astype(mx.float32)
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.link_mix_gate.weight"] = dm.link_mix_gate.weight.astype(mx.float32)
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.factorial_strength"] = dm.factorial_strength.astype(mx.float32)
                 if dm.has_lora and dm.shared_expert is not None:
                     for pname in ("gate_proj", "up_proj", "down_proj"):
                         dense_updates[f"{prefix}{dm.layer_idx}.mlp.shared_expert.{pname}.weight"] = (
@@ -1950,6 +2156,23 @@ class FourPlusOneCompressor:
                         [1.0] + [0.25 / (2 ** (r - 1)) for r in range(1, eff_loops)], dtype=mx.float32
                     )
                     dense_weights[f"{prefix}{layer_idx}.mlp.loop_feedback"] = mx.array([0.25], dtype=mx.float32)
+                    if cfg.factorial_routing and 2 <= cfg.num_pillars <= 5:
+                        n_perm = math.factorial(cfg.num_pillars)
+                        dense_weights[f"{prefix}{layer_idx}.mlp.perm_gate.weight"] = mx.zeros(
+                            (n_perm, d_model), dtype=mx.float32
+                        )
+                        dense_weights[f"{prefix}{layer_idx}.mlp.perm_rank_logits"] = mx.linspace(
+                            1.0, -1.0, cfg.num_pillars, dtype=mx.float32
+                        )
+                        dense_weights[f"{prefix}{layer_idx}.mlp.indep_gate_logits"] = mx.zeros(
+                            (cfg.num_pillars,), dtype=mx.float32
+                        )
+                        dense_weights[f"{prefix}{layer_idx}.mlp.link_mix_gate.weight"] = mx.zeros(
+                            (1, d_model), dtype=mx.float32
+                        )
+                        dense_weights[f"{prefix}{layer_idx}.mlp.factorial_strength"] = mx.array(
+                            [0.0], dtype=mx.float32
+                        )
                 comp_pos += 1
 
                 layer_summaries.append(
@@ -1996,6 +2219,8 @@ class FourPlusOneCompressor:
             }
         kf_active = bool(cfg.knowledge_first or cfg.knowledge_first_token)
         eff_max_loops = max(1, int(cfg.max_loops)) if cfg.interlinked else 1
+        eff_factorial = bool(cfg.interlinked and cfg.factorial_routing and 2 <= cfg.num_pillars <= 5)
+        n_fact_paths = math.factorial(cfg.num_pillars) if eff_factorial else 0
         new_cfg["nplus1_knowledge_first"] = {
             "enabled": kf_active,
             "first_token_only": bool(cfg.knowledge_first_token),
@@ -2004,6 +2229,10 @@ class FourPlusOneCompressor:
             "coord_min_k": max(1, min(int(cfg.coord_min_k), int(cfg.num_pillars))),
             "coord_max_k": max(1, min(int(cfg.coord_max_k), int(cfg.num_pillars))),
             "interlinked": bool(cfg.interlinked),
+            "factorial_routing": eff_factorial,
+            "num_factorial_paths": n_fact_paths,
+            "factorial_early_exit": eff_factorial,
+            "independent_pillars": bool(cfg.independent_pillars),
             "max_loops": eff_max_loops,
             "loop_threshold": float(cfg.loop_threshold),
             "loop_tol": float(cfg.loop_tol),
@@ -2041,6 +2270,8 @@ class FourPlusOneCompressor:
                 calibration_samples=routing_profile.calibration_samples,
                 max_per_prompt=routing_profile.max_per_prompt,
                 max_layer_io_tokens=routing_profile.max_layer_io_tokens,
+                indep_solo_weight=cfg.indep_solo_weight,
+                indep_ortho_weight=cfg.indep_ortho_weight,
             )
 
         elapsed_s = round(time.perf_counter() - t0, 3)
@@ -2072,6 +2303,9 @@ class FourPlusOneCompressor:
             knowledge_first_token=bool(cfg.knowledge_first_token),
             adaptive_k=bool(cfg.adaptive_k),
             interlinked=bool(cfg.interlinked),
+            factorial_routing=eff_factorial,
+            num_factorial_paths=n_fact_paths,
+            independent_pillars=bool(cfg.independent_pillars),
             max_loops=eff_max_loops,
             loop_threshold=float(cfg.loop_threshold),
             closed_loop_distill=bool(
