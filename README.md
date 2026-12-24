@@ -4,6 +4,24 @@
 
 ![1+4 Coordinated Interlinked Pillars & N+1 Sparse Architecture](docs/brahma_1plus4_architecture.png)
 
+## Brahma-21L Architecture & Verified SFT LoRA Progress (`develop/unified-memory-brahma`)
+
+- **Interactive Architecture & Docs:**
+  - [Brahma-21L Architecture HTML (`docs/brahma_21l_architecture.html`)](docs/brahma_21l_architecture.html)
+  - [Brahma-21L Layer Explorer (`docs/brahma_21l_explorer.html`)](docs/brahma_21l_explorer.html)
+  - [Architecture & Build Memory (`docs/memory.md`)](docs/memory.md)
+- **Model Layout:** `21` compressed `1+4` MoE layers (`P0` Logic/Reasoning, `P1` Math/Coding, `P2` Saved Memory/Vision, `P3` Philosophy/Emotion + always-active `+1` Shared Knowledge `K`) + `19` escaped 256-expert layers (`16+1` bit) + `40.96 GB` zero-RAM SSD-PLE tables.
+- **Verified Controller-Off SFT LoRA Results (`scripts/colab_brahma_sft.py`, `nplus1_moe/sft_lora.py`):**
+
+| Model / Checkpoint | GSM8K (50) | HumanEval (30) | MBPP (30) | Total (110) |
+| :--- | :---: | :---: | :---: | :---: |
+| Before SFT (controller off) | 4.0% (2) | 3.3% (1) | 3.3% (1) | **4 / 110 (3.6%)** |
+| Previous 21L ceiling (`Comp21L_from16p1`) | 16.0% (8) | 13.3% (4) | 3.3% (1) | **13 / 110 (11.8%)** |
+| SFT LoRA (`100 steps`, 400 examples, val loss `0.5506`) | 22.0% (11) | 20.0% (6) | 23.3% (7) | **24 / 110 (21.8%)** |
+| **SFT LoRA Full 1024 (`Step 1,600`, val loss `0.4666`)** | **22.0% (11)** | **30.0% (9)** | **33.3% (10)** | **30 / 110 (27.3%)** |
+
+---
+
 **Run 30B–300B+ Mixture-of-Experts (MoE) Text & Vision-Language LLMs on Unified Memory machines — Apple Silicon (`M1–M6+`), Intel (`Core Ultra / x86_64`), and Qualcomm Snapdragon (`X Elite / X Plus / X2 ARM64`) — without loading the full model into RAM.**
 
 This repository combines two co-designed architectural patterns:
