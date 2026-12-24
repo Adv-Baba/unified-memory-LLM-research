@@ -6,6 +6,8 @@
 
 ## Brahma-21L Architecture & Verified SFT LoRA Progress (`develop/unified-memory-brahma`)
 
+![Brahma-21L Cognitive Chunking & Subtle System Controller Architecture](docs/brahma_21l_architecture.png)
+
 - **Interactive Architecture & Docs:**
   - [Brahma-21L Architecture HTML (`docs/brahma_21l_architecture.html`)](docs/brahma_21l_architecture.html)
   - [Brahma-21L Layer Explorer (`docs/brahma_21l_explorer.html`)](docs/brahma_21l_explorer.html)
