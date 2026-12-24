@@ -522,6 +522,47 @@ def _metal_available() -> bool:
     return _METAL_OK
 
 
+_BACKENDS = ("metal", "mlx_gpu", "cpu")
+_BACKEND: str | None = None
+
+
+def cuda_available() -> bool:
+    """True when MLX has a non-Metal GPU (the CUDA backend from ``mlx[cuda]``)."""
+    try:
+        if hasattr(mx, "cuda"):
+            return bool(mx.cuda.is_available())
+        return not _metal_available() and bool(mx.is_available(mx.gpu))
+    except Exception:
+        return False
+
+
+def q16p1_backend() -> str:
+    """Pick the 16+1-bit expert backend once per process.
+
+    - ``metal``  : fused Metal kernels (Apple Silicon).
+    - ``mlx_gpu``: portable MLX GPU ops (NVIDIA CUDA via ``mlx[cuda]``, e.g. Google Colab).
+    - ``cpu``    : native C99 / NumPy fallback.
+
+    ``NPLUS1_Q16P1_BACKEND`` overrides the choice (``mlx_gpu`` on a Mac checks the CUDA path against Metal).
+    """
+    global _BACKEND
+    if _BACKEND is None:
+        forced = os.environ.get("NPLUS1_Q16P1_BACKEND", "").strip().lower()
+        if forced:
+            if forced not in _BACKENDS:
+                raise ValueError(f"NPLUS1_Q16P1_BACKEND must be one of {_BACKENDS}, got {forced!r}")
+            if forced == "metal" and not _metal_available():
+                raise RuntimeError("NPLUS1_Q16P1_BACKEND=metal but Metal is unavailable")
+            _BACKEND = forced
+        elif _metal_available():
+            _BACKEND = "metal"
+        elif cuda_available():
+            _BACKEND = "mlx_gpu"
+        else:
+            _BACKEND = "cpu"
+    return _BACKEND
+
+
 def _get_kernels():
     global _K16_BMV, _K16_GU, _K16_GU_SRAM, _K16_DN, _K16_DN_HALF16, _K16_PF_GU, _K16_PF_DN
     if _K16_BMV is None:
@@ -990,6 +1031,182 @@ def q16p1_fused_moe_forward_cpu(
     return mx.array(out_np, dtype=mx.float16)
 
 
+_BIT_POS_32_MX: mx.array | None = None
+
+
+def _dequant_16p1_ops(masks: mx.array, vals: mx.array) -> mx.array:
+    """Reference MLX-ops dequant of 16+1-bit weights: masks ``(..., M, N_blk)`` + vals ``(..., M, N_blk, 16)`` -> ``(..., M, N_blk*32)`` fp16.
+
+    The i-th kept value belongs to the i-th set mask bit in ascending bit order (same as Metal ``ctz``).
+    """
+    global _BIT_POS_32_MX
+    if _BIT_POS_32_MX is None:
+        _BIT_POS_32_MX = mx.arange(32, dtype=mx.uint32)
+    vals = vals.reshape(*masks.shape, 16).astype(mx.float16)
+    bits = (masks[..., None] >> _BIT_POS_32_MX) & mx.array(1, dtype=mx.uint32)
+    pos = mx.clip(mx.cumsum(bits.astype(mx.int32), axis=-1) - 1, 0, 15)
+    W = mx.where(bits.astype(mx.bool_), mx.take_along_axis(vals, pos, axis=-1), mx.array(0.0, dtype=mx.float16))
+    return W.reshape(*masks.shape[:-1], masks.shape[-1] * 32)
+
+
+# One CUDA thread per 32-weight block: same result as _dequant_16p1_ops in a single launch
+# (the ops version is ~8 kernels with large uint32/int32 temporaries per weight matrix).
+_DEQUANT_CUDA_SOURCE = """
+    int total = 1;
+    for (int i = 0; i < masks_ndim; ++i) total *= masks_shape[i];
+    const size_t blk = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (blk >= (size_t)total) return;
+    const uint32_t m = masks[blk];
+    const auto* v = vals + blk * 16;
+    auto* w = W + blk * 32;
+    int j = 0;
+    #pragma unroll
+    for (int b = 0; b < 32; ++b) {
+      if ((m >> b) & 1u) {
+        w[b] = static_cast<OutT>(static_cast<float>(v[j < 16 ? j : 15]));
+        ++j;
+      } else {
+        w[b] = static_cast<OutT>(0.0f);
+      }
+    }
+"""
+_DEQUANT_CUDA_KERNEL = None
+_DEQUANT_CUDA_OK: bool | None = None
+
+
+def _cuda_dequant_enabled() -> bool:
+    """Use the CUDA dequant kernel on NVIDIA GPUs (``NPLUS1_CUDA_DEQUANT=0`` keeps the ops version)."""
+    global _DEQUANT_CUDA_OK
+    if _DEQUANT_CUDA_OK is None:
+        _DEQUANT_CUDA_OK = (
+            os.environ.get("NPLUS1_CUDA_DEQUANT", "1") != "0"
+            and not _metal_available()
+            and cuda_available()
+            and hasattr(mx.fast, "cuda_kernel")
+        )
+    return _DEQUANT_CUDA_OK
+
+
+def _dequant_16p1_cuda(masks: mx.array, vals: mx.array, dtype=mx.float16) -> mx.array:
+    global _DEQUANT_CUDA_KERNEL
+    if _DEQUANT_CUDA_KERNEL is None:
+        _DEQUANT_CUDA_KERNEL = mx.fast.cuda_kernel(
+            name="nplus1_dequant_16p1",
+            input_names=["masks", "vals"],
+            output_names=["W"],
+            source=_DEQUANT_CUDA_SOURCE,
+        )
+    n_blocks = 1
+    for d in masks.shape:
+        n_blocks *= int(d)
+    out_shape = (*masks.shape[:-1], masks.shape[-1] * 32)
+    return _DEQUANT_CUDA_KERNEL(
+        inputs=[masks.astype(mx.uint32), vals.reshape(*masks.shape, 16).astype(mx.float16)],
+        template=[("OutT", dtype)],
+        grid=(n_blocks, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[dtype],
+    )[0]
+
+
+def _dequant_16p1_mx(masks: mx.array, vals: mx.array, dtype=mx.float16) -> mx.array:
+    """Exact on-GPU dequant of 16+1-bit weights to ``dtype``: masks ``(..., M, N_blk)`` + vals ``(..., M, N_blk, 16)`` -> ``(..., M, N_blk*32)``."""
+    if _cuda_dequant_enabled():
+        return _dequant_16p1_cuda(masks, vals, dtype)
+    W = _dequant_16p1_ops(masks, vals)
+    return W if dtype == mx.float16 else W.astype(dtype)
+
+
+def _silu_f32(x: mx.array) -> mx.array:
+    return x * mx.sigmoid(x)
+
+
+def q16p1_batched_matvec_mx(x: mx.array, masks: mx.array, vals: mx.array) -> mx.array:
+    """Portable MLX GPU batched matvec: x ``(E, K)`` @ W_16p1^T -> ``(E, M)`` fp16 (fp32 accumulation)."""
+    W = _dequant_16p1_mx(masks, vals, mx.float32)
+    return mx.matmul(W, x.astype(mx.float32)[..., None])[..., 0].astype(mx.float16)
+
+
+def q16p1_fused_moe_forward_mx(
+    x_1d: mx.array,
+    slot_ids: mx.array,
+    weights: mx.array,
+    g_masks: mx.array,
+    g_vals: mx.array,
+    u_masks: mx.array,
+    u_vals: mx.array,
+    d_masks: mx.array,
+    d_vals: mx.array,
+) -> mx.array:
+    """Portable MLX GPU fused MoE decode: dequantizes only the selected slab slots, SwiGLU, weighted sum."""
+    x = x_1d.reshape(-1).astype(mx.float32)
+    Wg = _dequant_16p1_mx(g_masks[slot_ids], g_vals[slot_ids], mx.float32)
+    Wu = _dequant_16p1_mx(u_masks[slot_ids], u_vals[slot_ids], mx.float32)
+    Wd = _dequant_16p1_mx(d_masks[slot_ids], d_vals[slot_ids], mx.float32)
+    g = mx.matmul(Wg, x[:, None])[..., 0]
+    u = mx.matmul(Wu, x[:, None])[..., 0]
+    act = (_silu_f32(g) * u).astype(mx.float16).astype(mx.float32)  # Metal stores act as fp16
+    outs = mx.matmul(Wd, act[..., None])[..., 0]
+    return mx.sum(outs * weights.astype(mx.float32)[:, None], axis=0).astype(mx.float16)
+
+
+def q16p1_prefill_mlp_mx(
+    x: mx.array,
+    gm: mx.array, gv: mx.array,
+    um: mx.array, uv: mx.array,
+    dm: mx.array, dv: mx.array,
+) -> mx.array:
+    """Portable MLX GPU multi-token SwiGLU for one 16+1-bit expert: x ``(T, D)`` -> ``(T, D)`` fp16."""
+    xf = x.astype(mx.float32)
+    g = mx.matmul(xf, _dequant_16p1_mx(gm, gv, mx.float32).T)
+    u = mx.matmul(xf, _dequant_16p1_mx(um, uv, mx.float32).T)
+    act = (_silu_f32(g) * u).astype(mx.float16).astype(mx.float32)
+    return mx.matmul(act, _dequant_16p1_mx(dm, dv, mx.float32).T).astype(mx.float16)
+
+
+def q16p1_prefill_experts_mx(
+    x: mx.array,
+    slots: list[int],
+    tokens: list[np.ndarray],
+    weights: list[np.ndarray],
+    slabs,
+    max_experts: int = 32,
+) -> mx.array:
+    """Weighted sum of many resident 16+1-bit experts over their routed tokens: x ``(T, D)`` -> ``(T, D)`` fp32.
+
+    Same math as calling :func:`q16p1_prefill_mlp_mx` per expert, but experts with a similar token
+    count share one batched matmul (padded with zero-weight rows). ~250 experts per layer then need
+    a few dozen GPU launches instead of thousands, which is what limits CUDA throughput.
+    """
+    T, D = x.shape
+    xf = x.astype(mx.float32)
+    y_acc = mx.zeros((T, D), dtype=mx.float32)
+    buckets: dict[int, list[int]] = {}
+    for i, tok in enumerate(tokens):
+        buckets.setdefault(1 << (len(tok) - 1).bit_length(), []).append(i)
+    for n, members in sorted(buckets.items()):
+        for start in range(0, len(members), max_experts):
+            part = members[start : start + max_experts]
+            tok_np = np.zeros((len(part), n), dtype=np.int32)
+            wt_np = np.zeros((len(part), n), dtype=np.float32)
+            for row, i in enumerate(part):
+                tok_np[row, : len(tokens[i])] = tokens[i]
+                wt_np[row, : len(weights[i])] = weights[i]
+            tok = mx.array(tok_np)
+            slot = mx.array([slots[i] for i in part], dtype=mx.int32)
+            gm, gv, um, uv, dm, dv = (t[slot] for t in slabs)
+            xs = xf[tok]  # (E, n, D)
+            g = mx.matmul(xs, _dequant_16p1_mx(gm, gv, mx.float32).swapaxes(-1, -2))
+            u = mx.matmul(xs, _dequant_16p1_mx(um, uv, mx.float32).swapaxes(-1, -2))
+            act = (_silu_f32(g) * u).astype(mx.float16).astype(mx.float32)
+            y = mx.matmul(act, _dequant_16p1_mx(dm, dv, mx.float32).swapaxes(-1, -2)).astype(mx.float16)
+            y = y.astype(mx.float32) * mx.array(wt_np)[..., None]
+            y_acc = y_acc.at[tok.reshape(-1)].add(y.reshape(-1, D))
+            mx.eval(y_acc)  # frees this group's dequantized weights
+    return y_acc
+
+
 def _pick_sram_bucket(dim: int) -> int:
     for b in (512, 1024, 2048, 4096, 8192):
         if dim <= b:
@@ -998,8 +1215,11 @@ def _pick_sram_bucket(dim: int) -> int:
 
 
 def q16p1_batched_matvec(x: mx.array, masks: mx.array, vals: mx.array) -> mx.array:
-    """Batched 16+1-bit Metal/CPU matvec for prefill: x (E, K) @ W_16p1^T -> (E, M)."""
-    if not _metal_available():
+    """Batched 16+1-bit Metal/MLX-GPU/CPU matvec for prefill: x (E, K) @ W_16p1^T -> (E, M)."""
+    backend = q16p1_backend()
+    if backend == "mlx_gpu":
+        return q16p1_batched_matvec_mx(x, masks, vals)
+    if backend == "cpu":
         return q16p1_batched_matvec_cpu(x, masks, vals)
     bmv, _, _, _, _, _, _ = _get_kernels()
     E, M, _ = masks.shape
@@ -1023,8 +1243,11 @@ def q16p1_fused_moe_forward(
     d_masks: mx.array,
     d_vals: mx.array,
 ) -> mx.array:
-    """2-launch zero-copy fused Metal (M1-M6+) or Intel/Snapdragon CPU forward for 16+1-bit (9.0 bpw)."""
-    if not _metal_available():
+    """2-launch zero-copy fused Metal (M1-M6+), portable MLX GPU (CUDA), or CPU forward for 16+1-bit (9.0 bpw)."""
+    backend = q16p1_backend()
+    if backend == "mlx_gpu":
+        return q16p1_fused_moe_forward_mx(x_1d, slot_ids, weights, g_masks, g_vals, u_masks, u_vals, d_masks, d_vals)
+    if backend == "cpu":
         return q16p1_fused_moe_forward_cpu(x_1d, slot_ids, weights, g_masks, g_vals, u_masks, u_vals, d_masks, d_vals)
     _, k_gu, k_gu_sram, k_dn, k_dn_h16, _, _ = _get_kernels()
     K = slot_ids.shape[0]
@@ -1087,7 +1310,10 @@ def q16p1_prefill_mlp(
     T = x.shape[0]
     d_ff = gm.shape[0]
     D = dm.shape[0]
-    if not _metal_available():
+    backend = q16p1_backend()
+    if backend == "mlx_gpu":
+        return q16p1_prefill_mlp_mx(x, gm, gv, um, uv, dm, dv)
+    if backend == "cpu":
         mx.eval(x, gm, gv, um, uv, dm, dv)
         x_np = np.asarray(x.astype(mx.float32))
         Wg = _dequant_16p1_np(np.asarray(gm), np.asarray(gv))

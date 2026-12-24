@@ -16,7 +16,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from nplus1_moe.gemma_repair import DEFAULT_GEMMA_TEACHER_MODEL, GemmaRepairConfig
+from nplus1_moe.gemma_repair import (
+    DEFAULT_GEMMA_TEACHER_MODEL,
+    GemmaRepairConfig,
+    build_pillar_donor_preset,
+    fetch_pillar_donor_layers,
+)
 from nplus1_moe.pillar_compressor import (
     QWEN4_35B_21L_ESCAPE_LAYERS,
     FourPlusOneCompressor,
@@ -73,10 +78,22 @@ def main() -> None:
         help="Use the sensitivity-optimal 21-layer 1+4 layout for 40-layer Qwen4-35B (escapes 19 anchor layers)",
     )
     parser.add_argument(
+        "--donor-preset",
+        choices=["qwen3_gemma4", "qwen3_gemma4_moe", "lightweight", "qwen3_mistral", "gemma4_only"],
+        default=None,
+        help="Optional per-pillar pre-trained donor splicing preset (P0..P3 matched to Qwen3-VL / Gemma 4 / Mistral)",
+    )
+    parser.add_argument(
+        "--donor-cache-root",
+        type=str,
+        default="./models/donors",
+        help="Root cache directory for --donor-preset single-layer donor weights",
+    )
+    parser.add_argument(
         "--gemma-model-dir",
         type=str,
         default=None,
-        help="Optional local google/gemma-3-27b-it directory for cross-model projected MLP weak-point repair",
+        help="Optional local Gemma 4 / Gemma 3 directory for single-donor cross-model projected MLP weak-point repair",
     )
     parser.add_argument(
         "--gemma-layer-idx",
@@ -197,6 +214,40 @@ def main() -> None:
         default=0.75,
         help="Blend weight on closed-loop student activations vs teacher anchor (default: 0.75)",
     )
+    parser.add_argument(
+        "--cognitive-chunking",
+        action="store_true",
+        help="Enable 21L Cognitive Chunk Bank + cross-layer working-memory chunk state + per-pillar mini-loops",
+    )
+    parser.add_argument(
+        "--num-chunk-slots",
+        type=int,
+        default=64,
+        help="Number of reusable schema chunks in CognitiveChunkBank (default: 64)",
+    )
+    parser.add_argument(
+        "--pillar-mini-loops",
+        type=int,
+        default=3,
+        help="Per-pillar mini-loop iterations when --cognitive-chunking is enabled (default: 3)",
+    )
+    parser.add_argument(
+        "--mini-loop-tol",
+        type=float,
+        default=0.05,
+        help="Early-exit relative delta tolerance inside each pillar mini-loop (default: 0.05)",
+    )
+    parser.add_argument(
+        "--energy-blocks",
+        action="store_true",
+        help="Enable 7 closed-loop internal Energy Blocks (Mooladhara..Sahastrar) + 3 Nadi sub-networks (no external connection)",
+    )
+    parser.add_argument(
+        "--energy-block-stride",
+        type=int,
+        default=3,
+        help="Compressed-layer stride between Energy Blocks (default: 3 -> 7 blocks across 21L)",
+    )
     parser.add_argument("--max-layers", type=int, default=0, help="Limit layers for quick experiments (0 = all)")
     args = parser.parse_args()
 
@@ -206,14 +257,20 @@ def main() -> None:
     if args.preset_21l and not escape_layers:
         escape_layers = QWEN4_35B_21L_ESCAPE_LAYERS
 
+    donor_specs = ()
+    if args.donor_preset:
+        donor_specs = build_pillar_donor_preset(args.donor_preset, cache_root=args.donor_cache_root)
+        fetch_pillar_donor_layers(donor_specs, cache_root=args.donor_cache_root)
+
     gemma_repair = (
         GemmaRepairConfig(
             teacher_model=args.gemma_teacher_model,
             gemma_model_dir=args.gemma_model_dir,
             gemma_layer_idx=args.gemma_layer_idx,
             teacher_api_url=args.gemma_teacher_url,
+            pillar_donors=donor_specs,
         )
-        if (args.gemma_model_dir or args.gemma_teacher_url)
+        if (args.gemma_model_dir or args.gemma_teacher_url or donor_specs)
         else None
     )
 
@@ -255,6 +312,12 @@ def main() -> None:
         max_loops=args.max_loops,
         loop_threshold=args.loop_threshold,
         loop_tol=args.loop_tol,
+        cognitive_chunking=bool(args.cognitive_chunking or args.energy_blocks),
+        num_chunk_slots=args.num_chunk_slots,
+        pillar_mini_loops=args.pillar_mini_loops if (args.cognitive_chunking or args.energy_blocks) else 1,
+        mini_loop_tol=args.mini_loop_tol,
+        energy_blocks=bool(args.energy_blocks),
+        energy_block_stride=args.energy_block_stride,
         closed_loop_distill=not args.no_closed_loop,
         closed_loop_weight=args.closed_loop_weight,
         gemma_repair=gemma_repair,
@@ -292,6 +355,16 @@ def main() -> None:
             else "single-pass"
         )
         print(f"  routing     : 1+4 Knowledge-First ({mode_desc}) | {coord_desc} | {loop_desc}")
+        if cfg.cognitive_chunking:
+            eb_desc = (
+                f" + {len(range(0, res.num_layers, max(1, cfg.energy_block_stride)))} closed-loop Energy Blocks (stride={cfg.energy_block_stride}, internal-only)"
+                if cfg.energy_blocks
+                else ""
+            )
+            print(
+                f"  chunking    : CognitiveChunkBank (slots={cfg.num_chunk_slots}, "
+                f"pillar_mini_loops={cfg.pillar_mini_loops}){eb_desc}"
+            )
         if res.kl_steps == 0:
             print(
                 "  [Hint]      : --calibrate-steps 0 kept x-space router centroids for gate(x + k_out). "

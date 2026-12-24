@@ -61,6 +61,9 @@ class SSDNgramStore:
     def _pread_one(self, off: int, row_bytes: int) -> bytes:
         return os.pread(self.fd, row_bytes, off)
 
+    def _pread_many(self, offs: list[int], row_bytes: int) -> list[bytes]:
+        return [os.pread(self.fd, row_bytes, off) for off in offs]
+
     def read_rows_1tok(
         self,
         layer_idx: int,
@@ -133,8 +136,11 @@ class SSDNgramStore:
 
         if misses:
             if self._pool is not None and len(misses) > 4:
-                futs = [self._pool.submit(self._pread_one, off, row_bytes) for _, _, off in misses]
-                raws = [f.result() for f in futs]
+                # One task per group of rows: a task per 256-byte row costs far more than the read.
+                offs = [off for _, _, off in misses]
+                step = max(1, -(-len(offs) // 32))
+                futs = [self._pool.submit(self._pread_many, offs[k : k + step], row_bytes) for k in range(0, len(offs), step)]
+                raws = [raw for f in futs for raw in f.result()]
             else:
                 fd = self.fd
                 raws = [os.pread(fd, row_bytes, off) for _, _, off in misses]

@@ -51,11 +51,14 @@ from .gemma_repair import (
     DEFAULT_GEMMA_TEACHER_MODEL,
     WEAK_POINT_REPAIR_PROMPTS,
     GemmaRepairConfig,
+    PillarDonorSpec,
     fetch_gemma_layer_safetensors,
     generate_gemma_weak_point_traces,
     load_gemma_mlp_weights,
+    load_pillar_donor_weights,
     project_gemma_mlp_to_pillar_basis,
     splice_gemma_residual_into_dead_neurons,
+    splice_per_pillar_donors_into_dead_neurons,
 )
 from .moe_runtime import build_factorial_basis
 from .knowledge_pillar import (
@@ -210,6 +213,12 @@ class PillarCompressionConfig:
     max_loops: int = 3  # Max iterative refinement loops across interlinked pillars until threshold is met
     loop_threshold: float = 0.75  # Coordinator confidence threshold to stop looping early (easy tokens exit in 1 loop)
     loop_tol: float = 0.05  # Relative residual delta tolerance for early loop convergence on r >= 1
+    cognitive_chunking: bool = False  # True = 21L Cognitive Chunk Bank + cross-layer working-memory state + per-pillar mini-loops
+    num_chunk_slots: int = 64  # Number of reusable cognitive schema chunks M in CognitiveChunkBank
+    pillar_mini_loops: int = 1  # Per-pillar iterative mini-loops (set to 3 for Brahma-21L Cognitive Chunking)
+    mini_loop_tol: float = 0.05  # Early-exit relative delta tolerance inside each pillar's mini-loop
+    energy_blocks: bool = False  # True = place an EnergyBlock at compressed-layer 1 and every `energy_block_stride` layers (7 blocks across 21L)
+    energy_block_stride: int = 3  # Stride across the 21 compressed layers (21 // 3 = 7 Energy Blocks)
     closed_loop_distill: bool = True  # True = sequential closed-loop distillation on real student activations from layers 0..i-1
     closed_loop_weight: float = 0.75  # Blend weight on student activations (1 - w on teacher anchor)
     gemma_repair: GemmaRepairConfig | None = None  # Optional google/gemma-3-27b-it weak-point repair
@@ -966,8 +975,292 @@ def build_pillar_link_matrix(pillar_link: mx.array) -> mx.array:
     return eye + mx.tanh(pillar_link.astype(mx.float32)) * 0.5 * (1.0 - eye)
 
 
+class CognitiveChunkBank(nn.Module):
+    """Reusable Cognitive Chunk Bank shared across the 21 compressed layers.
+
+    Models human cognitive chunking: recurring code/reasoning patterns bind to sparse reusable
+    schema slots in `chunk_memory` (M in R^{N_c x D}), and a working-memory chunk state `z^(l)`
+    is carried across compressed layers:
+        q = W_q(x + k_out)
+        alpha = softmax(cosine_sim(q, M) / tau)
+        c_chunk = alpha @ M
+        z^(l) = (1 - gamma_l) * z^(l-1) + gamma_l * c_chunk
+    """
+
+    def __init__(self, d_model: int, num_chunks: int = 64, init_temp: float = 0.15):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.num_chunks = max(4, int(num_chunks))
+        scale = 1.0 / math.sqrt(max(self.d_model, 1))
+        self.query_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.query_proj.weight = mx.eye(self.d_model, dtype=mx.float32) * 0.5
+        self.chunk_memory = mx.random.normal((self.num_chunks, self.d_model), dtype=mx.float32) * scale
+        self.log_temp = mx.array([math.log(max(float(init_temp), 0.05))], dtype=mx.float32)
+
+    def __call__(
+        self,
+        query_in: mx.array,
+        prev_state: mx.array | None = None,
+        blend_logit: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        q = self.query_proj(query_in.astype(mx.float32))
+        q_norm = q / (mx.sqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-8))
+        m_f32 = self.chunk_memory.astype(mx.float32)
+        m_norm = m_f32 / (mx.sqrt(mx.sum(m_f32 * m_f32, axis=-1, keepdims=True) + 1e-8))
+        tau = mx.clip(mx.exp(self.log_temp[0]), 0.05, 1.0)
+        sim = (q_norm @ m_norm.T) / tau
+        alpha = mx.softmax(sim, axis=-1)
+        c_chunk = alpha @ m_f32
+        if prev_state is None:
+            z_out = c_chunk
+        else:
+            gamma = mx.sigmoid(blend_logit[0]) if blend_logit is not None else mx.array(0.5, dtype=mx.float32)
+            z_out = (1.0 - gamma) * prev_state.astype(mx.float32) + gamma * c_chunk
+        return z_out, alpha, c_chunk
+
+
+class EnergyBlock(nn.Module):
+    """Hopfield-style Energy Block for stabilizing representations every 3 compressed layers (7 blocks across 21L).
+
+    Computes a bounded scalar energy `E(h, z)` against the Cognitive Chunk Bank `M` and applies a
+    differentiable energy-minimization (attractor relaxation) step:
+        E(h, z) = -tau * logsumexp(<q(h, z), m_j> / tau) + 0.5 * ||h - z||^2 / D
+        h_next  = h + eta * (attractor_chunk - h)
+    This pulls drifting hidden states back into low-energy cognitive basins every 3 layers.
+    """
+
+    def __init__(self, d_model: int, init_step: float = 0.2, init_temp: float = 0.2):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.proj.weight = mx.eye(self.d_model, dtype=mx.float32) * 0.5
+        self.step_logit = mx.array([math.log(init_step / max(1.0 - init_step, 1e-4))], dtype=mx.float32)
+        self.log_temp = mx.array([math.log(max(float(init_temp), 0.05))], dtype=mx.float32)
+        self.last_energy: mx.array | None = None
+
+    def __call__(
+        self,
+        h: mx.array,
+        chunk_bank: CognitiveChunkBank,
+        z_chunk: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        h_f32 = h.astype(mx.float32)
+        q_in = (h_f32 + z_chunk.astype(mx.float32)) if z_chunk is not None else h_f32
+        q = self.proj(q_in)
+        q_norm = q / mx.sqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-8)
+        m_f32 = chunk_bank.chunk_memory.astype(mx.float32)
+        m_norm = m_f32 / mx.sqrt(mx.sum(m_f32 * m_f32, axis=-1, keepdims=True) + 1e-8)
+
+        tau = mx.clip(mx.exp(self.log_temp[0]), 0.05, 1.0)
+        scores = (q_norm @ m_norm.T) / tau
+        # Hopfield log-sum-exp energy term + quadratic anchor to working-memory chunk
+        max_s = mx.max(scores, axis=-1, keepdims=True)
+        lse = max_s[..., 0] + mx.log(mx.sum(mx.exp(scores - max_s), axis=-1) + 1e-12)
+        hopfield_e = -tau * lse
+        if z_chunk is not None:
+            diff = h_f32 - z_chunk.astype(mx.float32)
+            anchor_e = 0.5 * mx.mean(diff * diff, axis=-1)
+            energy = hopfield_e + anchor_e
+        else:
+            energy = hopfield_e
+
+        # Modern Hopfield attractor update: pull h smoothly toward low-energy chunk attractor
+        attn = mx.softmax(scores, axis=-1)
+        attractor = attn @ m_f32
+        eta = 0.5 * mx.sigmoid(self.step_logit[0])  # bounded in (0, 0.5) for numerical stability
+        h_relaxed = h_f32 + eta * (attractor - h_f32)
+        self.last_energy = energy
+        return h_relaxed.astype(h.dtype), energy
+
+
+def is_energy_block_position(compressed_pos: int, stride: int = 3) -> bool:
+    """Return True for compressed-layer positions 0, 3, 6, 9, 12, 15, 18 (7 blocks across 21L)."""
+    return int(compressed_pos) >= 0 and int(stride) > 0 and (int(compressed_pos) % int(stride) == 0)
+
+
+ENERGY_CENTER_NAMES: tuple[str, ...] = (
+    "Sahastrar",    # E1 (pos 0, L1)  - First layer / Crown integration (feeds Sushumna into E2..E7 loop)
+    "Agnya",        # E2 (pos 3, L4)  - Forgiveness / Ida (E6->E2) & Pingala (E2->E7) crossover gate
+    "Vishuddhi",    # E3 (pos 6, L7)  - Collectivity
+    "Anahat",       # E4 (pos 9, L10) - Security / core coherence
+    "Nabhi",        # E5 (pos 12, L13) - Evolution
+    "Swadisthan",   # E6 (pos 15, L16) - Creativity / receives E7->E6 handoff & emits upward Ida (E6->E2)
+    "Mooladhara",   # E7 (pos 18, L19) - Foundation / receives downward Pingala (E2->E7) & hands off E7->E6
+)
+
+
+class _NadiSubNetwork(nn.Module):
+    """Lightweight closed-loop internal sub-network for one Nadi channel (Ida, Pingala, or Sushumna)."""
+
+    def __init__(self, d_model: int, bottleneck: int | None = None):
+        super().__init__()
+        d_b = bottleneck if bottleneck is not None else max(16, d_model // 4)
+        self.down = nn.Linear(d_model, d_b, bias=False)
+        self.up = nn.Linear(d_b, d_model, bias=False)
+        self.gate = nn.Linear(d_model, 1, bias=False)
+        self.gate.weight = mx.zeros((1, d_model), dtype=mx.float32)
+
+    def __call__(self, h: mx.array, prev_channel: mx.array | None = None) -> mx.array:
+        x = h.astype(mx.float32)
+        if prev_channel is not None:
+            x = x + 0.5 * prev_channel.astype(mx.float32)
+        delta = self.up(nn.silu(self.down(x)))
+        g = 0.5 * mx.sigmoid(self.gate(x))
+        return (x + g * delta).astype(h.dtype)
+
+
+class SubtleSystemController(nn.Module):
+    """100% Closed-Loop Internal Controller governing the 7-part Knowledge Block across 21 compressed layers.
+
+    Strictly internal (zero external/network hooks). Vertical top-down layer ordering (E1 first -> E7 last):
+      - 7 named Energy/Knowledge Blocks:
+          E1 Sahastrar (L1) -> E2 Agnya (L4, Crossover) -> E3 Vishuddhi (L7)
+          -> E4 Anahat (L10) -> E5 Nabhi (L13) -> E6 Swadisthan (L16) -> E7 Mooladhara (L19-21)
+      - 3 parallel Nadi sub-networks:
+          * Sushumna Nadi (Center / Present): runs downward E1 -> E2 -> E3 -> E4 -> E5 -> E6 -> E7
+          * Ida Nadi (Left / Past / Memory): normal load E6 (Swadisthan) -> E2 (Agnya); high load DIRECTLY E7 (Mooladhara) -> E2 (Agnya), bypassing E6
+          * Pingala Nadi (Right / Future / Action): runs downward E2 (Agnya) -> E7 (Mooladhara)
+      - Crossover gate at E2 (Agnya, 2nd block): balances upward Ida & downward Pingala with Sushumna
+      - Automatic internal high-load bypass: when information load at E7 exceeds threshold, routes directly E7 -> Ida -> E2 (skipping E6)
+    """
+
+    def __init__(self, d_model: int, num_chunks: int = 64, overload_threshold: float = 1.5):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.num_blocks = 7
+        self.external_connected = False  # Strictly closed-loop internal controller
+        self.overload_threshold = float(overload_threshold)
+        self.chunk_bank = CognitiveChunkBank(d_model=self.d_model, num_chunks=num_chunks)
+        self.energy_blocks = [EnergyBlock(self.d_model) for _ in range(self.num_blocks)]
+        # 7 Knowledge-Block segment projections (one per Energy Center, E1..E7)
+        self.knowledge_gates = [nn.Linear(self.d_model, 1, bias=False) for _ in range(self.num_blocks)]
+        for kg in self.knowledge_gates:
+            kg.weight = mx.zeros((1, self.d_model), dtype=mx.float32)
+        # 3 internal Nadi sub-networks + E2->E1 high-load sub-network + E2<->E3 (L5) Internet Bridge sub-network
+        self.ida_net = _NadiSubNetwork(self.d_model)
+        self.pingala_net = _NadiSubNetwork(self.d_model)
+        self.sushumna_net = _NadiSubNetwork(self.d_model)
+        self.e2_to_e1_net = _NadiSubNetwork(self.d_model)
+        self.internet_bridge_net = _NadiSubNetwork(self.d_model)
+        self.internet_bridge_between = ("E2", "E3")  # L6 between E2 (L4) and E3 (L7)
+        self.internet_bridge_layer = 6
+        # Agnya (E2) crossover mixing logits + E7->Ida->E2 & E2->E1 high-load escalation gains
+        self.agnya_cross_logits = mx.zeros((3,), dtype=mx.float32)
+        self.e7_overload_bypass_logit = mx.array([0.0], dtype=mx.float32)
+        self.e2_overload_logit = mx.array([0.0], dtype=mx.float32)
+
+    def bridge_internet(self, h_mid: mx.array, external_context: mx.array | None = None) -> mx.array:
+        """Internet-connected Sub-Network at L6 between E2 (Agnya, L4) and E3 (Vishuddhi, L7)."""
+        return self.internet_bridge_net(h_mid, prev_channel=external_context)
+
+    def step(
+        self,
+        block_idx: int,
+        h: mx.array,
+        state: dict[str, Any] | None = None,
+    ) -> tuple[mx.array, dict[str, Any]]:
+        """Process one Energy Center (block_idx 0=E1 Sahastrar .. 6=E7 Mooladhara) and return `(h_regulated, next_state)`.
+
+        - Normal load: Ida runs E6 -> E2; Pingala runs E2 -> E7; Sushumna runs E1 -> E7.
+        - High load at E7 (RMS > overload_threshold): bypasses E6 -> routes directly E7 -> Ida -> E2.
+        - High load at E2 (RMS > overload_threshold): routes E2 -> E1 via dedicated `e2_to_e1_net` sub-network.
+        """
+        b = int(block_idx)
+        assert 0 <= b < self.num_blocks
+        st = dict(state) if state is not None else {}
+
+        h_in = h.astype(mx.float32)
+        # E1 (Sahastrar, L1): absorb E2 -> E1 high-load escalation sub-network output if E2 was overloaded
+        if b == 0 and bool(st.get("e2_overload_active", False)) and st.get("e2_to_e1_overflow") is not None:
+            e2_gain = 0.5 * mx.sigmoid(self.e2_overload_logit[0])
+            h_in = h_in + e2_gain * st["e2_to_e1_overflow"].astype(mx.float32)
+
+        # Retrieve Cognitive Chunk for this Knowledge segment
+        z_chunk, alpha, _ = self.chunk_bank(h_in, prev_state=st.get("z_chunk"))
+
+        # Update 3 Nadi sub-networks + E2 -> E1 high-load sub-network
+        ida = st.get("ida")
+        pingala = st.get("pingala")
+        ida_e6_feedback = st.get("ida_e6_feedback")
+        ida_e7_direct = st.get("ida_e7_direct")
+        overload_active = bool(st.get("overload_active", False))
+        e2_overload_active = bool(st.get("e2_overload_active", False))
+        e2_to_e1_overflow = st.get("e2_to_e1_overflow")
+        sushumna = self.sushumna_net(h_in, prev_channel=st.get("sushumna"))
+
+        if b == 0:
+            # E1 (Sahastrar, L1): Crown entry; seeds Sushumna with cognitive chunk context
+            sushumna = self.sushumna_net(h_in + 0.25 * z_chunk, prev_channel=st.get("sushumna"))
+        elif b == 1:
+            # E2 (Agnya, L4): Crossover gate — high load uses DIRECT E7->Ida->E2 (bypassing E6); normal load uses E6->Ida->E2
+            if overload_active and ida_e7_direct is not None:
+                bypass_gain = mx.sigmoid(self.e7_overload_bypass_logit[0])
+                ida_in = bypass_gain * ida_e7_direct.astype(mx.float32)
+            elif ida_e6_feedback is not None:
+                ida_in = ida_e6_feedback
+            else:
+                ida_in = h_in
+            ida_c = self.ida_net(h_in, prev_channel=ida_in)
+            ping_c = self.pingala_net(h_in + 0.25 * z_chunk, prev_channel=pingala)
+            w_cross = mx.softmax(self.agnya_cross_logits, axis=-1)
+            ida, pingala = ida_c, ping_c
+            sushumna = (
+                w_cross[0] * sushumna.astype(mx.float32)
+                + w_cross[1] * ida.astype(mx.float32)
+                + w_cross[2] * pingala.astype(mx.float32)
+            )
+            # High load at E2 -> escalate upward to E1 (Sahastrar) via dedicated e2_to_e1_net sub-network
+            e2_load_rms = float(mx.mean(mx.sqrt(mx.mean(sushumna * sushumna, axis=-1) + 1e-6)).item())
+            e2_overload_active = e2_load_rms > self.overload_threshold
+            if e2_overload_active:
+                e2_to_e1_overflow = self.e2_to_e1_net(sushumna, prev_channel=ida)
+            else:
+                e2_to_e1_overflow = None
+        elif b < 5:
+            # E3 (Vishuddhi), E4 (Anahat), E5 (Nabhi): Pingala flows downward alongside Sushumna
+            pingala = self.pingala_net(h_in, prev_channel=pingala)
+        elif b == 5:
+            # E6 (Swadisthan, L16): normal-load Ida origin (E6 -> E2); Pingala continues to E7
+            ida = self.ida_net(h_in, prev_channel=ida)
+            ida_e6_feedback = ida
+            pingala = self.pingala_net(h_in, prev_channel=pingala)
+            sushumna = (sushumna.astype(mx.float32) + 0.25 * ida.astype(mx.float32)) / 1.25
+        else:
+            # E7 (Mooladhara, L19): Pingala anchor (E2 -> E7); on high info load, bypass E6 -> direct E7 -> Ida -> E2
+            pingala = self.pingala_net(h_in, prev_channel=pingala)
+            load_rms = float(mx.mean(mx.sqrt(mx.mean(h_in * h_in, axis=-1) + 1e-6)).item())
+            overload_active = load_rms > self.overload_threshold
+            if overload_active:
+                ida_e7_direct = self.ida_net(h_in, prev_channel=pingala)
+            else:
+                ida_e7_direct = None
+            sushumna = (sushumna.astype(mx.float32) + 0.25 * pingala.astype(mx.float32)) / 1.25
+
+        # Knowledge-segment gating + Hopfield EnergyBlock stabilization
+        k_gate = mx.sigmoid(self.knowledge_gates[b](sushumna.astype(mx.float32)))
+        h_mixed = h_in + k_gate * (sushumna.astype(mx.float32) - h_in)
+        h_reg, energy = self.energy_blocks[b](h_mixed, self.chunk_bank, z_chunk=z_chunk)
+
+        energies = list(st.get("energies", []))
+        energies.append(energy)
+        next_state: dict[str, Any] = {
+            "z_chunk": z_chunk,
+            "chunk_alpha": alpha,
+            "ida": ida,
+            "pingala": pingala,
+            "sushumna": sushumna,
+            "energies": energies,
+            "ida_e6_feedback": ida_e6_feedback,
+            "ida_e7_direct": ida_e7_direct,
+            "overload_active": overload_active,
+            "e2_overload_active": e2_overload_active,
+            "e2_to_e1_overflow": e2_to_e1_overflow,
+        }
+        return h_reg.astype(h.dtype), next_state
+
+
 class _Differentiable4P1MoE(nn.Module):
-    """100% differentiable dense-MLX 1+4 / 4+1 MoE with threshold-gated 4! coordination, independent pillars & loops."""
+    """100% differentiable dense-MLX 1+4 / 4+1 MoE with threshold-gated 4! coordination, cognitive chunking & loops."""
 
     def __init__(
         self,
@@ -990,6 +1283,12 @@ class _Differentiable4P1MoE(nn.Module):
         max_loops: int = 1,
         loop_threshold: float = 0.75,
         loop_tol: float = 0.05,
+        cognitive_chunking: bool = False,
+        chunk_bank: CognitiveChunkBank | None = None,
+        num_chunk_slots: int = 64,
+        pillar_mini_loops: int = 1,
+        mini_loop_tol: float = 0.05,
+        energy_block: bool = False,
     ):
         super().__init__()
         self.layer_idx = orig_moe.layer_idx
@@ -1049,6 +1348,29 @@ class _Differentiable4P1MoE(nn.Module):
         self.max_loops = max(1, int(max_loops)) if self.interlinked else 1
         self.loop_threshold = float(loop_threshold)
         self.loop_tol = float(loop_tol)
+        self.cognitive_chunking = bool(cognitive_chunking)
+        self.pillar_mini_loops = max(1, int(pillar_mini_loops)) if self.cognitive_chunking else 1
+        self.mini_loop_tol = float(mini_loop_tol)
+        self.chunk_bank: CognitiveChunkBank | None = None
+        self.energy_block: EnergyBlock | None = None
+        self.last_chunk_state: mx.array | None = None
+        self.last_chunk_weights: mx.array | None = None
+        self.last_energy: mx.array | None = None
+        if self.cognitive_chunking:
+            d_model = int(wg_stack.shape[-1])
+            self.chunk_bank = chunk_bank if chunk_bank is not None else CognitiveChunkBank(d_model, num_chunks=num_chunk_slots)
+            self.chunk_blend_logit = mx.array([0.0], dtype=mx.float32)
+            self.chunk_route_scale = mx.array([0.25], dtype=mx.float32)
+            self.pillar_chunk_beta = mx.full((self.num_experts,), 0.25, dtype=mx.float32)
+            self.pillar_mini_scales = mx.array(
+                [
+                    [1.0] + [0.25 / (2 ** (mr - 1)) for mr in range(1, self.pillar_mini_loops)]
+                    for _ in range(self.num_experts)
+                ],
+                dtype=mx.float32,
+            )
+            if energy_block:
+                self.energy_block = EnergyBlock(d_model)
 
         # Keep base merged pillar matrices FROZEN in FP32 so pretrained features are never overwritten
         self.wg_stack = wg_stack.astype(mx.float32)
@@ -1184,14 +1506,45 @@ class _Differentiable4P1MoE(nn.Module):
         wg_eff: mx.array,
         wu_eff: mx.array,
         wd_eff: mx.array,
+        z_chunk: mx.array | None = None,
     ) -> list[mx.array]:
-        x_w = x_step.astype(wg_eff.dtype)
-        outs: list[mx.array] = []
+        if not (self.cognitive_chunking and (self.pillar_mini_loops > 1 or z_chunk is not None)):
+            x_w = x_step.astype(wg_eff.dtype)
+            outs: list[mx.array] = []
+            for p in range(self.num_experts):
+                g = x_w @ wg_eff[p].T
+                u = x_w @ wu_eff[p].T
+                h = nn.silu(g) * u
+                outs.append((h @ wd_eff[p].T).astype(mx.float32) * self.pillar_scale[p])
+            return outs
+
+        outs = []
+        x_f32 = x_step.astype(mx.float32)
         for p in range(self.num_experts):
-            g = x_w @ wg_eff[p].T
-            u = x_w @ wu_eff[p].T
-            h = nn.silu(g) * u
-            outs.append((h @ wd_eff[p].T).astype(mx.float32) * self.pillar_scale[p])
+            h_p = x_f32
+            y_p_acc = mx.zeros_like(x_f32)
+            beta_p = mx.clip(self.pillar_chunk_beta[p], -1.0, 1.0)
+            active_p: mx.array | None = None
+            for mr in range(self.pillar_mini_loops):
+                inp_p = (h_p + beta_p * z_chunk) if z_chunk is not None else h_p
+                inp_w = inp_p.astype(wg_eff.dtype)
+                g = inp_w @ wg_eff[p].T
+                u = inp_w @ wu_eff[p].T
+                delta_p = ((nn.silu(g) * u) @ wd_eff[p].T).astype(mx.float32) * self.pillar_scale[p]
+                step_p = self.pillar_mini_scales[p, mr] * delta_p
+                if mr == 0:
+                    y_p_acc = step_p
+                    active_p = mx.ones(x_f32.shape[:-1], dtype=mx.bool_)
+                else:
+                    assert active_p is not None
+                    y_p_acc = y_p_acc + mx.where(active_p[..., None], step_p, mx.array(0.0, dtype=mx.float32))
+                    step_norm = mx.sqrt(mx.sum(step_p * step_p, axis=-1) + 1e-12)
+                    tot_norm = mx.sqrt(mx.sum(y_p_acc * y_p_acc, axis=-1) + 1e-12)
+                    converged_p = (step_norm / tot_norm) < self.mini_loop_tol
+                    active_p = active_p & (~converged_p)
+                if mr + 1 < self.pillar_mini_loops:
+                    h_p = x_f32 + 0.25 * y_p_acc
+            outs.append(y_p_acc)
         return outs
 
     def _compute_coord_weights(
@@ -1258,11 +1611,21 @@ class _Differentiable4P1MoE(nn.Module):
         first_token_mask: mx.array | None = None,
         *,
         return_aux: bool = False,
+        chunk_state: mx.array | None = None,
     ) -> mx.array | tuple[mx.array, list[mx.array], mx.array, mx.array | None]:
         orig_dtype = x.dtype
         k_out: mx.array | None = None
         if self.knowledge_first and self.shared_expert is not None:
             k_out = self._compute_shared(x)
+
+        z_chunk: mx.array | None = None
+        if self.cognitive_chunking and self.chunk_bank is not None:
+            chunk_q_in = (x.astype(mx.float32) + k_out.astype(mx.float32)) if k_out is not None else x.astype(mx.float32)
+            z_chunk, chunk_alpha, _ = self.chunk_bank(
+                chunk_q_in, prev_state=chunk_state, blend_logit=self.chunk_blend_logit
+            )
+            self.last_chunk_state = z_chunk
+            self.last_chunk_weights = chunk_alpha
 
         wg_eff, wu_eff, wd_eff = self.merged_pillar_weights()
         if self.quant_bits == "4p1":
@@ -1285,8 +1648,10 @@ class _Differentiable4P1MoE(nn.Module):
 
         for r in range(self.max_loops):
             route_in = (x_cur + k_out.astype(mx.float32)) if k_out is not None else x_cur
+            if z_chunk is not None:
+                route_in = route_in + mx.clip(self.chunk_route_scale[0], 0.0, 1.0) * z_chunk
             probs, w_eff, conf = self._compute_coord_weights(route_in, link_mat)
-            pillar_outs = self._eval_all_pillars(x_cur, wg_eff, wu_eff, wd_eff)
+            pillar_outs = self._eval_all_pillars(x_cur, wg_eff, wu_eff, wd_eff, z_chunk=z_chunk)
             y_step = mx.zeros_like(x_cur, dtype=mx.float32)
             for p in range(self.num_experts):
                 y_step = y_step + pillar_outs[p] * w_eff[..., p : p + 1]
@@ -1319,6 +1684,12 @@ class _Differentiable4P1MoE(nn.Module):
         elif self.shared_expert is not None:
             k_out = self._compute_shared(x)
             y_routed = y_routed + k_out.astype(mx.float32)
+
+        if self.energy_block is not None and self.chunk_bank is not None:
+            y_routed, energy_val = self.energy_block(y_routed, self.chunk_bank, z_chunk=z_chunk)
+            self.last_energy = energy_val
+        else:
+            self.last_energy = None
 
         y_final = y_routed.astype(orig_dtype)
         if return_aux:
@@ -1747,6 +2118,22 @@ def calibrate_4plus1_routers_kl(
         kf_max_loops = int(kf_cfg.get("max_loops", 1))
         kf_loop_threshold = float(kf_cfg.get("loop_threshold", 0.75))
         kf_loop_tol = float(kf_cfg.get("loop_tol", 0.05))
+        kf_cognitive_chunking = bool(kf_cfg.get("cognitive_chunking", False))
+        kf_num_chunk_slots = int(kf_cfg.get("num_chunk_slots", 64))
+        kf_pillar_mini_loops = int(kf_cfg.get("pillar_mini_loops", 1))
+        kf_mini_loop_tol = float(kf_cfg.get("mini_loop_tol", 0.05))
+        kf_energy_blocks = bool(kf_cfg.get("energy_blocks", False))
+        kf_energy_block_stride = int(kf_cfg.get("energy_block_stride", 3))
+        subtle_controller = (
+            SubtleSystemController(d_model=d_model, num_chunks=kf_num_chunk_slots)
+            if (kf_cognitive_chunking and kf_energy_blocks)
+            else None
+        )
+        shared_chunk_bank = (
+            subtle_controller.chunk_bank
+            if subtle_controller is not None
+            else (CognitiveChunkBank(d_model=d_model, num_chunks=kf_num_chunk_slots) if kf_cognitive_chunking else None)
+        )
         comp_moes = [(pos, m) for pos, m in enumerate(moes) if m.layer_idx not in esc_set]
         n_comp_layers = len(comp_moes)
 
@@ -1774,8 +2161,16 @@ def calibrate_4plus1_routers_kl(
         last_comp_layer_idx = max(comp_by_layer.keys(), default=-1)
         has_seen_compressed = False
         gemma_mlp: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
-        if gemma_repair is not None and gemma_repair.gemma_model_dir:
-            gemma_mlp = load_gemma_mlp_weights(gemma_repair.gemma_model_dir, layer_idx=gemma_repair.gemma_layer_idx)
+        pillar_donors_loaded: dict[int, tuple[tuple[np.ndarray, np.ndarray, np.ndarray], PillarDonorSpec | None]] = {}
+        if gemma_repair is not None:
+            if gemma_repair.pillar_donors:
+                pillar_donors_loaded = load_pillar_donor_weights(
+                    gemma_repair,
+                    pillar_names=PILLAR_NAMES,
+                    num_pillars=num_pillars,
+                )
+            elif gemma_repair.gemma_model_dir:
+                gemma_mlp = load_gemma_mlp_weights(gemma_repair.gemma_model_dir, layer_idx=gemma_repair.gemma_layer_idx)
 
         try:
             os.pwrite(fd_out, out_header, 0)
@@ -1824,6 +2219,16 @@ def calibrate_4plus1_routers_kl(
                     max_loops=kf_max_loops,
                     loop_threshold=kf_loop_threshold,
                     loop_tol=kf_loop_tol,
+                    cognitive_chunking=kf_cognitive_chunking,
+                    chunk_bank=shared_chunk_bank,
+                    num_chunk_slots=kf_num_chunk_slots,
+                    pillar_mini_loops=kf_pillar_mini_loops,
+                    mini_loop_tol=kf_mini_loop_tol,
+                    energy_block=bool(
+                        kf_cognitive_chunking
+                        and kf_energy_blocks
+                        and is_energy_block_position(comp_idx, stride=kf_energy_block_stride)
+                    ),
                 )
 
                 if pos < len(layer_io) and layer_io[pos][0].size > 0:
@@ -1864,33 +2269,60 @@ def calibrate_4plus1_routers_kl(
                         indep_ortho_weight=indep_ortho_weight,
                         pillar_loss_weights=pillar_loss_weights,
                     )
-                    # Optional Gemma-3-27B-IT surgical dead-neuron residual repair (strictly monotonic: keeps only if loss drops!)
-                    if gemma_mlp is not None and gemma_repair is not None:
-                        y_cur = dm(x_train_arr).astype(mx.float32)
-                        mx.eval(y_cur)
-                        res_np = np.asarray(y_arr[0] - y_cur[0], dtype=np.float32)
-                        x_tr_np = np.asarray(x_train_arr[0], dtype=np.float32)
-                        dwg, dwu, dwd = project_gemma_mlp_to_pillar_basis(
-                            gemma_mlp[0],
-                            gemma_mlp[1],
-                            gemma_mlp[2],
-                            x_tr_np,
-                            res_np,
-                            target_d_ff=d_ff,
-                            projection_rank=gemma_repair.projection_rank,
-                            ridge_lambda=gemma_repair.ridge_lambda,
-                        )
+                    # Optional per-pillar pre-trained donor (or single Gemma donor) surgical dead-neuron residual repair
+                    # Strictly monotonic: keeps spliced weights ONLY if layer loss drops!
+                    if gemma_repair is not None and (pillar_donors_loaded or gemma_mlp is not None):
                         wg_m0, wu_m0, wd_m0 = dm.merged_pillar_weights()
                         mx.eval(wg_m0, wu_m0, wd_m0)
-                        wg_spliced, wu_spliced, wd_spliced = splice_gemma_residual_into_dead_neurons(
-                            np.asarray(wg_m0, dtype=np.float32),
-                            np.asarray(wu_m0, dtype=np.float32),
-                            np.asarray(wd_m0, dtype=np.float32),
-                            dwg,
-                            dwu,
-                            dwd,
-                            blend=gemma_repair.residual_blend,
-                        )
+                        gate_w0 = mx.array(dm.gate.weight)
+                        ps0 = mx.array(dm.pillar_scale)
+                        mx.eval(gate_w0, ps0)
+
+                        if pillar_donors_loaded:
+                            y_cur_raw, _yp, probs_r0, _k0 = dm(x_train_arr, return_aux=True)  # type: ignore[misc]
+                            y_cur = y_cur_raw.astype(mx.float32)
+                            mx.eval(y_cur, probs_r0)
+                            res_np = np.asarray(y_arr[0] - y_cur[0], dtype=np.float32)
+                            x_tr_np = np.asarray(x_train_arr[0], dtype=np.float32)
+                            probs_np = np.asarray(probs_r0[0].astype(mx.float32), dtype=np.float32)
+                            wg_spliced, wu_spliced, wd_spliced = splice_per_pillar_donors_into_dead_neurons(
+                                np.asarray(wg_m0, dtype=np.float32),
+                                np.asarray(wu_m0, dtype=np.float32),
+                                np.asarray(wd_m0, dtype=np.float32),
+                                x_tr_np,
+                                res_np,
+                                probs_np,
+                                pillar_donors_loaded,
+                                projection_rank=gemma_repair.projection_rank,
+                                blend=gemma_repair.residual_blend,
+                                ridge_lambda=gemma_repair.ridge_lambda,
+                                pillar_loss_weights=pillar_loss_weights,
+                            )
+                        else:
+                            assert gemma_mlp is not None
+                            y_cur = dm(x_train_arr).astype(mx.float32)
+                            mx.eval(y_cur)
+                            res_np = np.asarray(y_arr[0] - y_cur[0], dtype=np.float32)
+                            x_tr_np = np.asarray(x_train_arr[0], dtype=np.float32)
+                            dwg, dwu, dwd = project_gemma_mlp_to_pillar_basis(
+                                gemma_mlp[0],
+                                gemma_mlp[1],
+                                gemma_mlp[2],
+                                x_tr_np,
+                                res_np,
+                                target_d_ff=d_ff,
+                                projection_rank=gemma_repair.projection_rank,
+                                ridge_lambda=gemma_repair.ridge_lambda,
+                            )
+                            wg_spliced, wu_spliced, wd_spliced = splice_gemma_residual_into_dead_neurons(
+                                np.asarray(wg_m0, dtype=np.float32),
+                                np.asarray(wu_m0, dtype=np.float32),
+                                np.asarray(wd_m0, dtype=np.float32),
+                                dwg,
+                                dwu,
+                                dwd,
+                                blend=gemma_repair.residual_blend,
+                            )
                         dm.wg_stack = mx.array(wg_spliced, dtype=mx.float32)
                         dm.wu_stack = mx.array(wu_spliced, dtype=mx.float32)
                         dm.wd_stack = mx.array(wd_spliced, dtype=mx.float32)
@@ -1909,11 +2341,14 @@ def calibrate_4plus1_routers_kl(
                             closed_loop_weight=closed_loop_weight,
                             indep_solo_weight=0.0,
                             indep_ortho_weight=0.0,
+                            pillar_loss_weights=pillar_loss_weights,
                         )
                         if l_rep < l_final:
                             l_final = l_rep
                         else:
                             dm.wg_stack, dm.wu_stack, dm.wd_stack = wg_m0, wu_m0, wd_m0
+                            dm.gate.weight = gate_w0
+                            dm.pillar_scale = ps0
                             if dm.has_pillar_lora:
                                 dm.wg_lora_b = mx.zeros_like(dm.wg_lora_b)
                                 dm.wu_lora_b = mx.zeros_like(dm.wu_lora_b)
@@ -1968,6 +2403,9 @@ def calibrate_4plus1_routers_kl(
                     dense_updates[f"{prefix}{dm.layer_idx}.mlp.indep_gate_logits"] = dm.indep_gate_logits.astype(mx.float32)
                     dense_updates[f"{prefix}{dm.layer_idx}.mlp.link_mix_gate.weight"] = dm.link_mix_gate.weight.astype(mx.float32)
                     dense_updates[f"{prefix}{dm.layer_idx}.mlp.factorial_strength"] = dm.factorial_strength.astype(mx.float32)
+                if dm.cognitive_chunking:
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.pillar_mini_scales"] = dm.pillar_mini_scales.astype(mx.float32)
+                    dense_updates[f"{prefix}{dm.layer_idx}.mlp.pillar_chunk_beta"] = dm.pillar_chunk_beta.astype(mx.float32)
                 if dm.has_lora and dm.shared_expert is not None:
                     for pname in ("gate_proj", "up_proj", "down_proj"):
                         dense_updates[f"{prefix}{dm.layer_idx}.mlp.shared_expert.{pname}.weight"] = (
@@ -1975,6 +2413,17 @@ def calibrate_4plus1_routers_kl(
                         )
                 del dm, wg_s, wu_s, wd_s, wg_trained, wu_trained, wd_trained
                 mx.clear_cache()
+            # Persist shared CognitiveChunkBank & SubtleSystemController weights into dense_weights.safetensors
+            if subtle_controller is not None:
+                from mlx.utils import tree_flatten
+                for k, v in tree_flatten(subtle_controller.parameters()):
+                    if isinstance(v, mx.array):
+                        dense_updates[f"brahma.subtle_controller.{k}"] = v.astype(mx.float32)
+            elif shared_chunk_bank is not None:
+                from mlx.utils import tree_flatten
+                for k, v in tree_flatten(shared_chunk_bank.parameters()):
+                    if isinstance(v, mx.array):
+                        dense_updates[f"brahma.chunk_bank.{k}"] = v.astype(mx.float32)
             os.fsync(fd_out)
         finally:
             os.close(fd_out)
@@ -2403,6 +2852,15 @@ class FourPlusOneCompressor:
             "max_loops": eff_max_loops,
             "loop_threshold": float(cfg.loop_threshold),
             "loop_tol": float(cfg.loop_tol),
+            "cognitive_chunking": bool(cfg.cognitive_chunking),
+            "num_chunk_slots": int(cfg.num_chunk_slots),
+            "pillar_mini_loops": int(cfg.pillar_mini_loops) if cfg.cognitive_chunking else 1,
+            "mini_loop_tol": float(cfg.mini_loop_tol),
+            "energy_blocks": bool(cfg.cognitive_chunking and cfg.energy_blocks),
+            "energy_block_stride": int(cfg.energy_block_stride),
+            "energy_center_names": list(ENERGY_CENTER_NAMES) if (cfg.cognitive_chunking and cfg.energy_blocks) else [],
+            "subtle_system_closed_loop": bool(cfg.cognitive_chunking and cfg.energy_blocks),
+            "subtle_system_external_connected": False,
         }
         (dst_path / "config.json").write_text(json.dumps(new_cfg, indent=2))
 

@@ -35,7 +35,14 @@ from mlx_lm.utils import _get_classes
 
 from .q2p1 import Q2P1SSDStore, q2p1_batched_matvec, q2p1_fused_moe_forward
 from .q4p1 import Q4P1SSDStore, q4p1_batched_matvec, q4p1_fused_moe_forward, q4p1_prefill_mlp
-from .q16p1 import Q16P1SSDStore, q16p1_batched_matvec, q16p1_fused_moe_forward, q16p1_prefill_mlp
+from .q16p1 import (
+    Q16P1SSDStore,
+    q16p1_backend,
+    q16p1_batched_matvec,
+    q16p1_fused_moe_forward,
+    q16p1_prefill_experts_mx,
+    q16p1_prefill_mlp,
+)
 from .ssd_ple import attach_ssd_ple, load_dense_with_ssd_ple, load_gguf_ple_store, load_vision_weights_from_safetensors
 
 
@@ -653,6 +660,114 @@ def _extract_layer_loop_params(
 # Base Fast-Slab MoE Layer (In-Place Slab + Entropy/Warmth + Zero-Sync LUT)
 # ---------------------------------------------------------------------------
 
+class _BrahmaRuntimeState:
+    """Shared inference-time state for Brahma-21L:
+    21 per-layer local CognitiveChunkBanks + 1 common Master CognitiveChunkBank (= 22 total)
+    + SubtleSystemController (7 Energy Blocks E1-E7, 3 Nadis, E2->E1 SubNet, L6 Internet Bridge).
+    """
+
+    def __init__(
+        self,
+        *,
+        chunk_bank: Any | None = None,
+        layer_chunk_banks: list[Any] | None = None,
+        layer_chunk_mix_logits: mx.array | None = None,
+        subtle_controller: Any | None = None,
+        energy_stride: int = 3,
+    ):
+        self.chunk_bank = subtle_controller.chunk_bank if subtle_controller is not None else chunk_bank
+        self.layer_chunk_banks = list(layer_chunk_banks) if layer_chunk_banks else []
+        self.num_chunk_banks = (1 if self.chunk_bank is not None else 0) + len(self.layer_chunk_banks)
+        # RDBMS-style Primary Key (Master 0..M-1) / Foreign Key (Local layer i -> Master chunk_id) index
+        n_slots = int(self.chunk_bank.num_chunks) if self.chunk_bank is not None else 64
+        self.master_pk_ids = mx.arange(n_slots, dtype=mx.int32)
+        self.local_fk_maps = [mx.arange(n_slots, dtype=mx.int32) for _ in range(len(self.layer_chunk_banks))]
+        if layer_chunk_mix_logits is not None and len(self.layer_chunk_banks) > 0:
+            self.layer_chunk_mix_logits = layer_chunk_mix_logits.astype(mx.float32)
+        else:
+            self.layer_chunk_mix_logits = mx.zeros((max(1, len(self.layer_chunk_banks)),), dtype=mx.float32)
+        self.subtle_controller = subtle_controller
+        self.energy_stride = max(1, int(energy_stride))
+        self.z_chunk: mx.array | None = None
+        self.ctrl_state: dict[str, Any] | None = None
+        self.external_context: mx.array | None = None
+
+    def reset(self) -> None:
+        self.z_chunk = None
+        self.ctrl_state = None
+
+    def set_external_context(self, external_context: mx.array | None) -> None:
+        """Provide optional internet context tensor to the L6 (E2 <-> E3) Internet Bridge Sub-Network."""
+        self.external_context = external_context
+
+    def sync_layer_to_master(self, comp_pos: int, *, min_cosine: float = 0.85, ema: float = 0.1) -> dict[str, Any]:
+        """Validated FK -> PK merge from local bank `comp_pos` into common Master bank.
+
+        Only slots whose cosine coherence with their Master PK parent meets `min_cosine`
+        are allowed to update the Master bank, preventing noisy layers from corrupting it.
+        """
+        if self.chunk_bank is None or not (0 <= comp_pos < len(self.layer_chunk_banks)):
+            return {"synced": 0, "rejected": 0}
+        local_mem = self.layer_chunk_banks[comp_pos].chunk_memory.astype(mx.float32)
+        master_mem = self.chunk_bank.chunk_memory.astype(mx.float32)
+        fk = self.local_fk_maps[comp_pos]
+        parent_mem = master_mem[fk]
+        l_norm = local_mem / (mx.sqrt(mx.sum(local_mem * local_mem, axis=-1, keepdims=True)) + 1e-6)
+        p_norm = parent_mem / (mx.sqrt(mx.sum(parent_mem * parent_mem, axis=-1, keepdims=True)) + 1e-6)
+        cos = mx.sum(l_norm * p_norm, axis=-1)
+        valid_mask = cos >= float(min_cosine)
+        # Update only validated PK slots via gated EMA
+        gate = (float(ema) * valid_mask.astype(mx.float32))[:, None]
+        self.chunk_bank.chunk_memory = (1.0 - gate) * master_mem + gate * local_mem
+        mx.eval(self.chunk_bank.chunk_memory, valid_mask)
+        n_ok = int(mx.sum(valid_mask.astype(mx.int32)).item())
+        return {"layer": comp_pos, "synced": n_ok, "rejected": int(valid_mask.size - n_ok)}
+
+    def apply_pre_knowledge(self, comp_pos: int, x: mx.array, k_out: mx.array) -> mx.array:
+        if self.chunk_bank is None and not self.layer_chunk_banks:
+            return k_out
+        if comp_pos == 0:
+            self.z_chunk = None
+        q_in = (x + k_out).astype(mx.float32)
+        prev_z = self.z_chunk if (self.z_chunk is not None and self.z_chunk.shape == x.shape) else None
+
+        z_master = None
+        if self.chunk_bank is not None:
+            z_master, _, _ = self.chunk_bank(q_in, prev_state=prev_z)
+
+        z_local = None
+        if 0 <= comp_pos < len(self.layer_chunk_banks):
+            z_local, _, _ = self.layer_chunk_banks[comp_pos](q_in, prev_state=prev_z)
+
+        if z_local is not None and z_master is not None:
+            g_loc = mx.sigmoid(self.layer_chunk_mix_logits[comp_pos])
+            z_chunk = g_loc * z_local + (1.0 - g_loc) * z_master
+        else:
+            z_chunk = z_local if z_local is not None else z_master
+
+        self.z_chunk = z_chunk
+        return (k_out.astype(mx.float32) + 0.1 * z_chunk).astype(k_out.dtype)
+
+    def apply_post_layer(self, comp_pos: int, y: mx.array) -> mx.array:
+        if self.subtle_controller is None:
+            return y
+        out = y
+        # L6 (0-indexed comp_pos == 5, between E2 at L4 and E3 at L7): Internet Bridge Sub-Network
+        if comp_pos == 5 and self.external_context is not None:
+            out = self.subtle_controller.bridge_internet(out, external_context=self.external_context)
+        # 7 Energy Blocks at comp_pos 0, 3, 6, 9, 12, 15, 18 (L1, L4, L7, L10, L13, L16, L19)
+        if comp_pos >= 0 and (comp_pos % self.energy_stride == 0):
+            block_idx = comp_pos // self.energy_stride
+            if 0 <= block_idx < self.subtle_controller.num_blocks:
+                # Reset shape-mismatched state on prefill -> decode transition
+                if self.ctrl_state is not None:
+                    sush = self.ctrl_state.get("sushumna")
+                    if sush is not None and sush.shape != out.shape:
+                        self.ctrl_state = None
+                out, self.ctrl_state = self.subtle_controller.step(block_idx, out, state=self.ctrl_state)
+        return out
+
+
 class _BaseFastSlabMoE(nn.Module):
     """Shared zero-copy pre-allocated GPU slab + entropy/warmth sorting + GPU LUT fast-path."""
 
@@ -689,8 +804,12 @@ class _BaseFastSlabMoE(nn.Module):
         indep_gate_logits: mx.array | None = None,
         link_mix_gate_weight: mx.array | None = None,
         factorial_strength: mx.array | None = None,
+        brahma_state: _BrahmaRuntimeState | None = None,
+        brahma_comp_pos: int = -1,
     ):
         super().__init__()
+        self._brahma_state = brahma_state
+        self._brahma_comp_pos = int(brahma_comp_pos)
         self.gate = orig_mlp.gate
         self.top_k = int(orig_mlp.top_k)
         self.shared_expert = getattr(orig_mlp, "shared_expert", None)
@@ -1316,6 +1435,10 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         w_slab = mx.array(w_list, dtype=mx.float32)
         return self._fused_call(x_1d, slot_ids, w_slab, self._slabs)
 
+    def _prefill_cached_batched(self, x_f16, eids, tok_by_eid, wt_by_eid) -> mx.array | None:
+        """Run all slab-resident experts together, or None to run them one by one."""
+        return None
+
     def forward_routed(self, x_flat: mx.array, inds: mx.array, weights: mx.array) -> mx.array:
         """Execute pre-routed experts (used by custom architectures like DeepSeek-V4 and prefill)."""
         orig_dtype = x_flat.dtype
@@ -1341,23 +1464,16 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         self._sync_gpu_warmth()
 
         # Sort unique experts by descending prompt warmth so the hottest context experts enter the slab!
-        # Group (tok_pos, weight) per expert in ONE O(T*K) pass (avoids 256x np.where scans)
-        tok_by_eid: dict[int, list[int]] = {}
-        wt_by_eid: dict[int, list[float]] = {}
-        for t_i in range(T):
-            row_e = idx_np[t_i]
-            row_w = w_np[t_i]
-            for k_i in range(K):
-                w_val = float(row_w[k_i])
-                if abs(w_val) < 1e-7:
-                    continue
-                e = int(row_e[k_i])
-                if e not in tok_by_eid:
-                    tok_by_eid[e] = [t_i]
-                    wt_by_eid[e] = [w_val]
-                else:
-                    tok_by_eid[e].append(t_i)
-                    wt_by_eid[e].append(w_val)
+        # Group (tok_pos, weight) per expert with one stable sort (token order is kept within an expert)
+        e_flat, w_flat_np = idx_np.ravel(), w_np.ravel()
+        used = np.flatnonzero(np.abs(w_flat_np) >= 1e-7)
+        used = used[np.argsort(e_flat[used], kind="stable")]
+        eids_u, starts = np.unique(e_flat[used], return_index=True)
+        tok_by_eid: dict[int, np.ndarray] = {}
+        wt_by_eid: dict[int, np.ndarray] = {}
+        for e, rows in zip(eids_u.tolist(), np.split(used, starts[1:])):
+            tok_by_eid[e] = (rows // K).astype(np.int32)
+            wt_by_eid[e] = w_flat_np[rows]
 
         unique_eids = sorted(
             tok_by_eid.keys(),
@@ -1390,9 +1506,14 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         next_job = _submit_batch(cold_eids[:io_batch]) if cold_eids else None
 
         # 1. Run ALL slab-cached experts on GPU with ZERO per-expert syncs!
+        batched = self._prefill_cached_batched(x_f16, cached_eids, tok_by_eid, wt_by_eid) if cached_eids else None
+        if batched is not None:
+            y_acc = batched
         for eid in cached_eids:
             s = self.eid_to_slot[eid]
             self.eid_to_slot.move_to_end(eid)
+            if batched is not None:
+                continue
             tok_mx = mx.array(tok_by_eid[eid], dtype=mx.int32)
             wt_mx = mx.array(wt_by_eid[eid], dtype=mx.float32)
             x_sel = x_f16[tok_mx]
@@ -1801,17 +1922,26 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         # Knowledge-First Hierarchical Routing (+1 Knowledge coordinates 1..4 interlinked pillars)
         if self.knowledge_first and self.shared_expert is not None:
             k_out = self._compute_shared(x)
+            if self._brahma_state is not None:
+                k_out = self._brahma_state.apply_pre_knowledge(self._brahma_comp_pos, x, k_out)
             if B == 1 and L == 1:
                 if self.knowledge_first_token and self._decode_step == 0:
                     self._decode_step = 1
                     if self._spec_active:
                         self._spec_record = self._zero_spec_record
-                    return k_out.astype(orig_dtype)
+                    out_1 = k_out.astype(orig_dtype)
+                    if self._brahma_state is not None:
+                        out_1 = self._brahma_state.apply_post_layer(self._brahma_comp_pos, out_1).astype(orig_dtype)
+                    return out_1
                 self._decode_step += 1
                 if getattr(self, "_coord_loop_active", False):
                     if self._spec_active and self._slabs is not None:
-                        return self._run_1plus4_coord_1tok_gpu(x, k_out)
-                    return self._run_1plus4_coord_1tok_sync(x, k_out)
+                        out_1 = self._run_1plus4_coord_1tok_gpu(x, k_out)
+                    else:
+                        out_1 = self._run_1plus4_coord_1tok_sync(x, k_out)
+                    if self._brahma_state is not None:
+                        out_1 = self._brahma_state.apply_post_layer(self._brahma_comp_pos, out_1).astype(orig_dtype)
+                    return out_1
 
                 logits = self.gate((x + k_out).astype(mx.float32))
                 if self._spec_active and self._slabs is not None:
@@ -1819,18 +1949,27 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                     self._spec_record = (idx_s, keep, missed, dropped)
                     x_1d = x.reshape(D).astype(mx.float16)
                     y = self._fused_call(x_1d, safe_slots, w_norm, self._slabs)
-                    return (y.reshape(1, 1, D).astype(orig_dtype) + k_out).astype(orig_dtype)
+                    out_1 = (y.reshape(1, 1, D).astype(orig_dtype) + k_out).astype(orig_dtype)
+                    if self._brahma_state is not None:
+                        out_1 = self._brahma_state.apply_post_layer(self._brahma_comp_pos, out_1).astype(orig_dtype)
+                    return out_1
 
                 eids, w_list = self._select_decode_experts(logits[0, 0])
                 x_1d = x.reshape(D).astype(mx.float16)
                 y = self._run_1tok_sync(x_1d, eids, w_list)
-                return (y.reshape(1, 1, D).astype(orig_dtype) + k_out).astype(orig_dtype)
+                out_1 = (y.reshape(1, 1, D).astype(orig_dtype) + k_out).astype(orig_dtype)
+                if self._brahma_state is not None:
+                    out_1 = self._brahma_state.apply_post_layer(self._brahma_comp_pos, out_1).astype(orig_dtype)
+                return out_1
 
             first_chunk = self._decode_step == 0
             self._decode_step += L
             start = int(self.knowledge_first_token and first_chunk)
             if start == L:
-                return k_out.astype(orig_dtype)
+                out_p = k_out.astype(orig_dtype)
+                if self._brahma_state is not None:
+                    out_p = self._brahma_state.apply_post_layer(self._brahma_comp_pos, out_p).astype(orig_dtype)
+                return out_p
             routed_x = x[:, start:, :]
             k_routed = k_out[:, start:, :]
             if getattr(self, "_coord_loop_active", False):
@@ -1845,7 +1984,10 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                 ).reshape(B, L - start, D)
             if start:
                 y_routed = mx.concatenate([mx.zeros_like(k_out[:, :1, :]), y_routed], axis=1)
-            return (y_routed + k_out).astype(orig_dtype)
+            out_p = (y_routed + k_out).astype(orig_dtype)
+            if self._brahma_state is not None:
+                out_p = self._brahma_state.apply_post_layer(self._brahma_comp_pos, out_p).astype(orig_dtype)
+            return out_p
 
         logits = self.gate(x.astype(mx.float32))
 
@@ -1953,6 +2095,18 @@ class FastSlab16P1MoE(FastSlab2P1MoE):
     def _prefill_expert(self, x_sel, n_sel: int, tup_b):
         gm, gv, um, uv, dm, dv = tup_b
         return q16p1_prefill_mlp(x_sel, gm, gv, um, uv, dm, dv)
+
+    def _prefill_cached_batched(self, x_f16, eids, tok_by_eid, wt_by_eid) -> mx.array | None:
+        # NVIDIA only: Metal keeps its fused per-expert kernels. NPLUS1_BATCH_PREFILL=0 turns it off.
+        if q16p1_backend() != "mlx_gpu" or os.environ.get("NPLUS1_BATCH_PREFILL", "1") == "0":
+            return None
+        return q16p1_prefill_experts_mx(
+            x_f16,
+            [self.eid_to_slot[e] for e in eids],
+            [tok_by_eid[e] for e in eids],
+            [wt_by_eid[e] for e in eids],
+            self._slabs,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2482,6 +2636,10 @@ def load_nplus1_model(
     coord_top_p: float | None = None,
 ):
     """Load any converted nplus1-moe directory (dense_weights.safetensors + experts_*.bin)."""
+    from .cuda_gated_delta import install as _install_cuda_gated_delta
+
+    if _install_cuda_gated_delta():
+        print("[CUDA] gated delta: custom kernel (replaces mlx-lm's per-token loop)", flush=True)
     model_dir = Path(model_dir)
     if mode == "16p1":
         matches = sorted(p for p in model_dir.glob("*16p1bit*.bin") if "escaped" not in p.name)
@@ -2618,6 +2776,67 @@ def load_nplus1_model(
     kf_max_loops = int(kf_cfg.get("max_loops", 1))
     kf_loop_threshold = float(loop_threshold) if loop_threshold is not None else float(kf_cfg.get("loop_threshold", 0.75))
     kf_loop_tol = float(kf_cfg.get("loop_tol", 0.05))
+    kf_cog_chunk = bool(kf_cfg.get("cognitive_chunking", False))
+    kf_num_chunk_slots = int(kf_cfg.get("num_chunk_slots", 64))
+    kf_energy_blocks = bool(kf_cfg.get("energy_blocks", False))
+    kf_energy_stride = int(kf_cfg.get("energy_block_stride", 3))
+
+    brahma_state: _BrahmaRuntimeState | None = None
+    if kf_cog_chunk:
+        from .pillar_compressor import CognitiveChunkBank, SubtleSystemController
+
+        d_model_cfg = int(cfg.get("hidden_size", (cfg.get("text_config") or {}).get("hidden_size", 2048)))
+        # Load 21 optional per-layer local CognitiveChunkBanks (21 local + 1 common master = 22 total)
+        layer_banks: list[Any] = []
+        lcb_prefix = "brahma.layer_chunk_banks."
+        lcb_indices = sorted(
+            {
+                int(k[len(lcb_prefix) :].split(".", 1)[0])
+                for k in dense_weights
+                if k.startswith(lcb_prefix)
+            }
+        )
+        for bi in lcb_indices:
+            lb = CognitiveChunkBank(d_model=d_model_cfg, num_chunks=kf_num_chunk_slots)
+            pfx = f"{lcb_prefix}{bi}."
+            lb_w = [(k[len(pfx) :], v) for k, v in dense_weights.items() if k.startswith(pfx)]
+            if lb_w:
+                lb.load_weights(lb_w, strict=False)
+            layer_banks.append(lb)
+        mix_logits = dense_weights.get("brahma.layer_chunk_mix_logits")
+
+        if kf_energy_blocks:
+            ctrl = SubtleSystemController(d_model=d_model_cfg, num_chunks=kf_num_chunk_slots)
+            ctrl_w = [
+                (k[len("brahma.subtle_controller.") :], v)
+                for k, v in dense_weights.items()
+                if k.startswith("brahma.subtle_controller.")
+            ]
+            if ctrl_w:
+                ctrl.load_weights(ctrl_w, strict=False)
+            brahma_state = _BrahmaRuntimeState(
+                subtle_controller=ctrl,
+                layer_chunk_banks=layer_banks,
+                layer_chunk_mix_logits=mix_logits,
+                energy_stride=kf_energy_stride,
+            )
+        else:
+            cb = CognitiveChunkBank(d_model=d_model_cfg, num_chunks=kf_num_chunk_slots)
+            cb_w = [
+                (k[len("brahma.chunk_bank.") :], v)
+                for k, v in dense_weights.items()
+                if k.startswith("brahma.chunk_bank.")
+            ]
+            if cb_w:
+                cb.load_weights(cb_w, strict=False)
+            brahma_state = _BrahmaRuntimeState(
+                chunk_bank=cb,
+                layer_chunk_banks=layer_banks,
+                layer_chunk_mix_logits=mix_logits,
+                energy_stride=kf_energy_stride,
+            )
+        model.brahma_state = brahma_state
+        model.brahma_controller = brahma_state.subtle_controller
 
     layers = model.layers if hasattr(model, "layers") else model.model.layers
     moes = []
@@ -2680,6 +2899,8 @@ def load_nplus1_model(
                     indep_gate_logits=lp["indep_gate_logits"],
                     link_mix_gate_weight=lp["link_mix_gate_weight"],
                     factorial_strength=lp["factorial_strength"],
+                    brahma_state=brahma_state,
+                    brahma_comp_pos=comp_pos,
                 )
                 if kf_enabled and m.shared_expert is None and not missing_shared_warned:
                     print(
@@ -2702,6 +2923,7 @@ def load_nplus1_model(
                 or p.endswith("mlp.perm_gate")
                 or p.endswith("mlp.link_mix_gate")
                 or "vision_tower" in p
+                or "brahma" in p
             ):
                 return False
             w = getattr(m, "weight", None)

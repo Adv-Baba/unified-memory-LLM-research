@@ -22,3 +22,5 @@ shards/
 .DS_Store
 .vscode/
 .idea/
+
+/data/openthoughts/

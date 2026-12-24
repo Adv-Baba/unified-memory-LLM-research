@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Brahma-21L — 1+4 Cognitive MoE Architecture</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --ida: #0284c7;
+      --pingala: #d97706;
+      --success: #16a34a;
+      --error: #dc2626;
+      --violet: #7c3aed;
+      --cyan: #0891b2;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --card: #111827;
+        --border: #334155;
+        --fg: #f1f5f9;
+        --muted: #94a3b8;
+        --primary: #60a5fa;
+        --primary-fg: #0b1120;
+        --ida: #38bdf8;
+        --pingala: #fbbf24;
+        --success: #4ade80;
+        --error: #f87171;
+        --violet: #a78bfa;
+        --cyan: #22d3ee;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.45;
+    }
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 6px 24px rgba(0,0,0,0.06);
+    }
+    h1 {
+      font-size: 18px;
+      margin: 0 0 4px 0;
+    }
+    .subtitle {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 14px;
+    }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .btn-group { display: flex; gap: 6px; flex-wrap: wrap; }
+    button {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      cursor: pointer;
+    }
+    button.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--primary-fg);
+    }
+    .badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--success);
+      font-weight: 600;
+    }
+    .svg-wrap { width: 100%; overflow-x: auto; text-align: center; }
+    svg { width: 100%; max-width: 600px; height: auto; user-select: none; }
+    .hidden { display: none; }
+    .pillars-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 8px;
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .pillar-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      background: var(--bg);
+    }
+    .pillar-card .title { font-weight: 700; margin-bottom: 2px; }
+    .pillar-card .desc { color: var(--muted); font-size: 11px; }
+    .detail {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .detail strong { color: var(--fg); }
+    .stats {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 6px;
+    }
+    .stats span strong { color: var(--fg); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Brahma-21L — 1+4 Cognitive MoE Architecture</h1>
+    <div class="subtitle">21 Compressed Layers (84 Routed Pillars) + 19 Full Layers (256 Experts) · 22 CognitiveChunkBanks (1,408 Slots, PK/FK Validated) · 7 Energy Blocks (E1–E7)</div>
+
+    <div class="bar">
+      <div class="btn-group">
+        <button id="btn-macro" class="active" onclick="setView('macro')">7 Energy Blocks + 3 Nadis (Vertical)</button>
+        <button id="btn-layer" onclick="setView('layer')">Inside Each of 21 Layers (Vertical)</button>
+      </div>
+      <span class="badge">Runtime Active · Standalone Browser Ready</span>
+    </div>
+
+    <!-- View 1: Vertical Subtle System Controller -->
+    <div id="view-macro" class="svg-wrap">
+      <svg viewBox="0 0 580 545" role="img" aria-label="Brahma-21L Vertical Subtle System Controller">
+        <defs>
+          <marker id="arr-sush" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="var(--primary)" />
+          </marker>
+          <marker id="arr-ida" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="var(--ida)" />
+          </marker>
+          <marker id="arr-ping" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="var(--pingala)" />
+          </marker>
+        </defs>
+
+        <rect x="8" y="8" width="564" height="529" rx="12" fill="none" stroke="var(--border)" stroke-dasharray="5 4" stroke-width="1.4" />
+        <text x="290" y="28" text-anchor="middle" font-size="12" font-weight="600" fill="var(--muted)">SubtleSystemController · Internet Bridge ONLY at L6 (E2 ↔ E3)</text>
+
+        <!-- Unified Ida Nadi -->
+        <text x="72" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ida)">Ida Nadi ↑</text>
+        <text x="72" y="242" text-anchor="middle" font-size="11" fill="var(--muted)">Normal: E6 → E2</text>
+        <text x="72" y="258" text-anchor="middle" font-size="11" font-weight="600" fill="var(--error)">High Load: E7 → E2</text>
+        <text x="72" y="273" text-anchor="middle" font-size="11" fill="var(--muted)">(Skips E6)</text>
+
+        <!-- Pingala Nadi -->
+        <text x="456" y="250" text-anchor="middle" font-size="12" font-weight="700" fill="var(--pingala)">Pingala Nadi</text>
+        <text x="456" y="266" text-anchor="middle" font-size="11" fill="var(--muted)">(Right / Action)</text>
+        <text x="456" y="282" text-anchor="middle" font-size="11" font-weight="600" fill="var(--pingala)">E2 → E7 ↓</text>
+
+        <!-- Unified Ida Trunk -->
+        <path d="M 134 398 L 134 156 Q 134 132 190 132" fill="none" stroke="var(--ida)" stroke-width="2.5" marker-end="url(#arr-ida)" />
+        <path d="M 192 404 L 134 404" fill="none" stroke="var(--ida)" stroke-width="2.2" />
+        <path d="M 192 474 L 134 474 L 134 398" fill="none" stroke="var(--error)" stroke-width="2.2" stroke-dasharray="5 3" />
+        <circle cx="134" cy="404" r="3.5" fill="var(--ida)" />
+
+        <!-- Pingala Path -->
+        <path d="M 388 132 C 452 155, 452 448, 390 472" fill="none" stroke="var(--pingala)" stroke-width="2.3" stroke-dasharray="6 3" marker-end="url(#arr-ping)" />
+
+        <!-- Agnya E2 Crossover X -->
+        <path d="M 244 88 C 258 100, 322 100, 336 112" fill="none" stroke="var(--ida)" stroke-width="1.8" opacity="0.85" />
+        <path d="M 336 88 C 322 100, 258 100, 244 112" fill="none" stroke="var(--pingala)" stroke-width="1.8" opacity="0.85" />
+
+        <!-- E2 -> E1 High-Load Escalation SubNet -->
+        <path d="M 388 122 C 446 118, 446 68, 392 64" fill="none" stroke="var(--violet)" stroke-width="2.4" stroke-dasharray="5 3" marker-end="url(#arr-sush)" />
+        <text x="492" y="86" text-anchor="middle" font-size="12" font-weight="700" fill="var(--violet)">E2 → E1 ↑</text>
+        <text x="492" y="101" text-anchor="middle" font-size="11" fill="var(--muted)">(High-Load SubNet)</text>
+
+        <!-- L6 Internet Bridge SubNet -->
+        <circle cx="290" cy="168" r="4.5" fill="var(--success)" />
+        <line x1="295" y1="168" x2="416" y2="168" stroke="var(--success)" stroke-width="2.3" marker-end="url(#arr-sush)" marker-start="url(#arr-sush)" />
+        <rect x="420" y="146" width="142" height="44" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.8" />
+        <text x="491" y="165" text-anchor="middle" font-size="12" font-weight="700" fill="var(--success)">Internet SubNet</text>
+        <text x="491" y="181" text-anchor="middle" font-size="11" fill="var(--muted)">L6 (Starts E3 → E7)</text>
+
+        <!-- Sushumna Spine -->
+        <line x1="290" y1="88" x2="290" y2="108" stroke="var(--primary)" stroke-width="2.4" marker-end="url(#arr-sush)" />
+        <line x1="290" y1="156" x2="290" y2="176" stroke="var(--primary)" stroke-width="2.4" marker-end="url(#arr-sush)" />
+        <line x1="290" y1="224" x2="290" y2="244" stroke="var(--primary)" stroke-width="2.4" marker-end="url(#arr-sush)" />
+        <line x1="290" y1="292" x2="290" y2="312" stroke="var(--primary)" stroke-width="2.4" marker-end="url(#arr-sush)" />
+        <line x1="290" y1="360" x2="290" y2="380" stroke="var(--primary)" stroke-width="2.4" marker-end="url(#arr-sush)" />
+        <line x1="290" y1="428" x2="290" y2="448" stroke="var(--primary)" stroke-width="2.4" marker-end="url(#arr-sush)" />
+
+        <g id="nodes"></g>
+      </svg>
+    </div>
+
+    <!-- View 2: Inside Each of 21 Compressed Layers -->
+    <div id="view-layer" class="svg-wrap hidden">
+      <svg viewBox="0 0 580 430" role="img" aria-label="Inside each of the 21 compressed layers">
+        <defs>
+          <marker id="arr-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="var(--primary)" />
+          </marker>
+        </defs>
+        <rect x="8" y="8" width="564" height="414" rx="12" fill="none" stroke="var(--border)" stroke-width="1.3" />
+        <text x="290" y="28" text-anchor="middle" font-size="12" font-weight="600" fill="var(--muted)">Inside Every Compressed Layer (21 Compressed · 19 Full Escaped)</text>
+
+        <rect x="145" y="42" width="290" height="42" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.5" />
+        <text x="290" y="67" text-anchor="middle" font-size="12" font-weight="700" fill="var(--fg)">Token x + Working Memory z(l-1)</text>
+        <line x1="290" y1="84" x2="290" y2="106" stroke="var(--primary)" stroke-width="2" marker-end="url(#arr-l)" />
+
+        <rect x="85" y="110" width="410" height="50" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.8" />
+        <text x="290" y="131" text-anchor="middle" font-size="12" font-weight="700" fill="var(--primary)">+1 Shared Knowledge K (7 Internal Segments)</text>
+        <text x="290" y="149" text-anchor="middle" font-size="11" fill="var(--muted)">Local Bank [1/21] (FK) + Master Bank (PK) · 64 Slots Each (22 Banks / 1,408 Slots)</text>
+        <line x1="290" y1="160" x2="290" y2="182" stroke="var(--primary)" stroke-width="2" marker-end="url(#arr-l)" />
+
+        <rect x="125" y="186" width="330" height="46" rx="8" fill="var(--card)" stroke="var(--ida)" stroke-width="1.8" />
+        <text x="290" y="206" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ida)">4! = 24 Factorial Router (Adaptive 1..4 Pillars)</text>
+        <text x="290" y="223" text-anchor="middle" font-size="11" fill="var(--muted)">Driven by x + k_out + z(l) · th=0.75 · top_p=0.85</text>
+
+        <path d="M 210 232 L 90 262" fill="none" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr-l)" />
+        <path d="M 264 232 L 224 262" fill="none" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr-l)" />
+        <path d="M 316 232 L 358 262" fill="none" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr-l)" />
+        <path d="M 370 232 L 492 262" fill="none" stroke="var(--primary)" stroke-width="1.8" marker-end="url(#arr-l)" />
+
+        <rect x="26" y="264" width="128" height="60" rx="8" fill="var(--card)" stroke="var(--ida)" stroke-width="1.6" />
+        <text x="90" y="283" text-anchor="middle" font-size="12" font-weight="700" fill="var(--ida)">P0 · Logic</text>
+        <text x="90" y="299" text-anchor="middle" font-size="11" fill="var(--fg)">+ Reasoning</text>
+        <text x="90" y="315" text-anchor="middle" font-size="11" fill="var(--muted)">3 Mini-Loops</text>
+
+        <rect x="160" y="264" width="128" height="60" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.6" />
+        <text x="224" y="283" text-anchor="middle" font-size="12" font-weight="700" fill="var(--success)">P1 · Math</text>
+        <text x="224" y="299" text-anchor="middle" font-size="11" fill="var(--fg)">+ Coding</text>
+        <text x="224" y="315" text-anchor="middle" font-size="11" fill="var(--muted)">3 Mini-Loops</text>
+
+        <rect x="294" y="264" width="128" height="60" rx="8" fill="var(--card)" stroke="var(--cyan)" stroke-width="1.6" />
+        <text x="358" y="283" text-anchor="middle" font-size="12" font-weight="700" fill="var(--cyan)">P2 · Memory</text>
+        <text x="358" y="299" text-anchor="middle" font-size="11" fill="var(--fg)">+ Vision</text>
+        <text x="358" y="315" text-anchor="middle" font-size="11" fill="var(--muted)">3 Mini-Loops</text>
+
+        <rect x="428" y="264" width="128" height="60" rx="8" fill="var(--card)" stroke="var(--violet)" stroke-width="1.6" />
+        <text x="492" y="283" text-anchor="middle" font-size="12" font-weight="700" fill="var(--violet)">P3 · Philosophy</text>
+        <text x="492" y="299" text-anchor="middle" font-size="11" fill="var(--fg)">+ Emotion</text>
+        <text x="492" y="315" text-anchor="middle" font-size="11" fill="var(--muted)">3 Mini-Loops</text>
+
+        <line x1="90" y1="332" x2="492" y2="332" stroke="var(--primary)" stroke-width="1.4" stroke-dasharray="4 3" />
+        <text x="290" y="346" text-anchor="middle" font-size="11" fill="var(--muted)">All 6 Pairwise Interlinks (P0↔P1..P2↔P3) · Confidence Loop (≤3 rounds)</text>
+
+        <path d="M 90 324 L 220 358" fill="none" stroke="var(--primary)" stroke-width="1.4" />
+        <path d="M 224 324 L 265 358" fill="none" stroke="var(--primary)" stroke-width="1.4" />
+        <path d="M 358 324 L 315 358" fill="none" stroke="var(--primary)" stroke-width="1.4" />
+        <path d="M 492 324 L 360 358" fill="none" stroke="var(--primary)" stroke-width="1.4" />
+
+        <rect x="105" y="358" width="370" height="48" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.8" />
+        <text x="290" y="379" text-anchor="middle" font-size="12" font-weight="700" fill="var(--success)">Layer Output + EnergyBlock (every 3rd layer)</text>
+        <text x="290" y="396" text-anchor="middle" font-size="11" fill="var(--muted)">L1 (E1) · L4 (E2) · L7 (E3) · L10 (E4) · L13 (E5) · L16 (E6) · L19 (E7)</text>
+      </svg>
+    </div>
+
+    <div class="pillars-grid">
+      <div class="pillar-card" style="border-color: var(--pingala);">
+        <div class="title" style="color: var(--pingala);">+1 · K (Always On)</div>
+        <div class="desc">Shared Knowledge (7 Segs · 40L)</div>
+      </div>
+      <div class="pillar-card" style="border-color: var(--ida);">
+        <div class="title" style="color: var(--ida);">21 × P0 · 3 Loops</div>
+        <div class="desc">Logic + Reasoning</div>
+      </div>
+      <div class="pillar-card" style="border-color: var(--success);">
+        <div class="title" style="color: var(--success);">21 × P1 · 3 Loops</div>
+        <div class="desc">Math + Coding</div>
+      </div>
+      <div class="pillar-card" style="border-color: var(--cyan);">
+        <div class="title" style="color: var(--cyan);">21 × P2 · 3 Loops</div>
+        <div class="desc">Saved Memory + Vision</div>
+      </div>
+      <div class="pillar-card" style="border-color: var(--violet);">
+        <div class="title" style="color: var(--violet);">21 × P3 · 3 Loops</div>
+        <div class="desc">Philosophy + Emotion</div>
+      </div>
+    </div>
+
+    <div class="stats">
+      <span><strong>Total Pillars:</strong> 84 (21 each of P0–P3)</span>
+      <span><strong>ChunkBanks:</strong> 22 (21 local + 1 Master, PK/FK)</span>
+      <span><strong>Total Slots:</strong> 1,408 (64 × 22)</span>
+      <span><strong>Vision Tensors:</strong> 333 preserved</span>
+    </div>
+
+    <div id="detail" class="detail">
+      <span><strong>E1 Sahastrar (L1 — First Layer):</strong> Crown entry &amp; top integration · feeds Sushumna down &amp; absorbs E2 → E1 High-Load SubNet.</span>
+      <span style="color: var(--primary); font-family: monospace;">Click any E1–E7 block</span>
+    </div>
+  </div>
+
+  <script>
+    const blocks = [
+      { id: "E1", name: "Sahastrar", layer: "L1 (First)", role: "First Layer (Crown Integration) · seeds Sushumna downward & absorbs E2 → E1 High-Load SubNet overflow.", accent: "var(--violet)" },
+      { id: "E2", name: "Agnya", layer: "L4 (Crossover)", role: "Crossover Gate (2nd block) · balances Ida & Pingala; on HIGH load escalates upward to E1 via dedicated SubNet.", accent: "var(--primary)" },
+      { id: "E3", name: "Vishuddhi", layer: "L7", role: "Collectivity · first Energy Block after L6 Internet Bridge; coordinates 4 pillars & 4! pathways.", accent: "var(--ida)" },
+      { id: "E4", name: "Anahat", layer: "L10", role: "Security · stabilizes middle-layer representation energy & coherence.", accent: "var(--cyan)" },
+      { id: "E5", name: "Nabhi", layer: "L13", role: "Evolution · refines working-memory cognitive chunks across all 3 Nadis.", accent: "var(--success)" },
+      { id: "E6", name: "Swadisthan", layer: "L16 (Normal Ida)", role: "Creativity · emits UPWARD Ida (E6 → E2) under normal load; bypassed on high info load.", accent: "var(--pingala)" },
+      { id: "E7", name: "Mooladhara", layer: "L19-21 (Last / Bypass)", role: "Foundation · receives Pingala (E2 → E7); on HIGH info load routes DIRECTLY E7 → Ida → E2 (skips E6).", accent: "var(--error)" }
+    ];
+
+    const nodesG = document.getElementById("nodes");
+    let selected = 0;
+
+    function renderNodes() {
+      nodesG.innerHTML = "";
+      blocks.forEach((b, i) => {
+        const x = 192, y = 42 + i * 68;
+        const isSel = i === selected;
+        const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        g.style.cursor = "pointer";
+        g.addEventListener("click", () => {
+          selected = i;
+          renderNodes();
+          document.getElementById("detail").innerHTML =
+            `<span><strong>${b.id} ${b.name} (${b.layer}):</strong> ${b.role}</span>` +
+            `<span style="color: var(--primary); font-family: monospace;">Block ${i + 1} / 7</span>`;
+        });
+
+        const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        rect.setAttribute("x", x);
+        rect.setAttribute("y", y);
+        rect.setAttribute("width", "196");
+        rect.setAttribute("height", "46");
+        rect.setAttribute("rx", "9");
+        rect.setAttribute("fill", "var(--card)");
+        rect.setAttribute("stroke", isSel ? b.accent : "var(--border)");
+        rect.setAttribute("stroke-width", isSel ? "2.4" : "1.5");
+        g.appendChild(rect);
+
+        const t1 = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        t1.setAttribute("x", x + 98);
+        t1.setAttribute("y", y + 19);
+        t1.setAttribute("text-anchor", "middle");
+        t1.setAttribute("font-size", "12");
+        t1.setAttribute("font-weight", "700");
+        t1.setAttribute("fill", b.accent);
+        t1.textContent = `${b.id} · ${b.name}`;
+        g.appendChild(t1);
+
+        const t2 = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        t2.setAttribute("x", x + 98);
+        t2.setAttribute("y", y + 36);
+        t2.setAttribute("text-anchor", "middle");
+        t2.setAttribute("font-size", "11");
+        t2.setAttribute("fill", "var(--muted)");
+        t2.textContent = b.layer;
+        g.appendChild(t2);
+
+        nodesG.appendChild(g);
+      });
+    }
+
+    function setView(v) {
+      const isMacro = v === "macro";
+      document.getElementById("view-macro").classList.toggle("hidden", !isMacro);
+      document.getElementById("view-layer").classList.toggle("hidden", isMacro);
+      document.getElementById("btn-macro").classList.toggle("active", isMacro);
+      document.getElementById("btn-layer").classList.toggle("active", !isMacro);
+    }
+
+    renderNodes();
+  </script>
+</body>
+</html>

@@ -614,7 +614,38 @@ def build_symbolic_distillation_corpus() -> list[tuple[str, str, str]]:
     for q, a in p3_cases:
         examples.append((sys_p3, q, a))
 
-    return examples
+    # Interleave across all 4 pillars (putting P2 visual-memory & P3 philosophy/emotion first in their
+    # buckets) so any `--target-tokens` budget (even 8K or 16K) is guaranteed full P0–P3 coverage.
+    p0_bucket: list[tuple[str, str, str]] = []
+    p1_bucket: list[tuple[str, str, str]] = []
+    p2_priority: list[tuple[str, str, str]] = []
+    p2_rest: list[tuple[str, str, str]] = []
+    p3_priority: list[tuple[str, str, str]] = []
+    p3_rest: list[tuple[str, str, str]] = []
+
+    for ex in examples:
+        sp, up, _ap = ex
+        if sp == sys_p2:
+            p2_priority.append(ex)
+        elif sp == sys_p3:
+            p3_priority.append(ex)
+        elif sp == sys_json:
+            p2_rest.append(ex)
+        elif sp == sys_fr:
+            p3_rest.append(ex)
+        elif sp == sys_py or up.startswith("Compute "):
+            p1_bucket.append(ex)
+        else:
+            p0_bucket.append(ex)
+
+    buckets = [p0_bucket, p1_bucket, p2_priority + p2_rest, p3_priority + p3_rest]
+    interleaved: list[tuple[str, str, str]] = []
+    max_len = max((len(b) for b in buckets), default=0)
+    for i in range(max_len):
+        for b in buckets:
+            if i < len(b):
+                interleaved.append(b[i])
+    return interleaved
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +657,7 @@ class KLDistillConfig:
     """Configuration for large-corpus End-to-End Residual-Highway Logit-KL Distillation."""
 
     max_tokens_per_sample: int = 256
-    target_total_tokens: int = 16384
+    target_total_tokens: int = 24000
     top_k_logits: int = 32
     temperature: float = 2.0
     kl_weight: float = 0.35
@@ -638,6 +669,7 @@ class KLDistillConfig:
     indep_solo_weight: float = 0.03
     indep_ortho_weight: float = 0.005
     pillar_loss_weights: tuple[float, ...] = (1.0, 1.0, 2.0, 2.0)  # 2x high-training emphasis on P2 & P3
+    monotonic_guard: bool = True  # Keep distilled layer weights ONLY if validation total loss improves
     seed: int = 42
 
 
@@ -678,6 +710,7 @@ def compute_residual_highway_kl(
     norm_eps: float,
     temperature: float = 2.0,
     apply_final_norm: bool = True,
+    sample_weights: mx.array | None = None,
 ) -> mx.array:
     """100%-differentiable end-to-end Logit-KL loss via Residual Highway to `lm_head`.
 
@@ -693,7 +726,12 @@ def compute_residual_highway_kl(
     p_t = mx.softmax(top_logits * inv_t, axis=-1)
     log_p_t = mx.log(p_t + 1e-12)
     log_p_s = mx.log(mx.softmax(z_s * inv_t, axis=-1) + 1e-12)
-    kl = mx.mean(mx.sum(p_t * (log_p_t - log_p_s), axis=-1))
+    kl_tok = mx.sum(p_t * (log_p_t - log_p_s), axis=-1)
+    if sample_weights is not None:
+        w = sample_weights / (mx.mean(sample_weights) + 1e-8)
+        kl = mx.mean(kl_tok * w)
+    else:
+        kl = mx.mean(kl_tok)
     return kl * (float(temperature) ** 2)
 
 
@@ -742,6 +780,9 @@ def distill_layer_logit_kl(
     base_wd_sq = float(mx.sum(dm.wd_stack * dm.wd_stack).item()) + 1e-6
     use_indep_aux = bool(dm.independent_pillars and (cfg.indep_solo_weight > 0.0 or cfg.indep_ortho_weight > 0.0))
 
+    use_pillar_w = any(abs(float(w) - 1.0) > 1e-6 for w in cfg.pillar_loss_weights[: dm.num_experts])
+    need_aux = bool(use_indep_aux or use_pillar_w)
+
     def _batch_loss(
         mod: _Differentiable4P1MoE,
         xb: mx.array,
@@ -750,7 +791,7 @@ def distill_layer_logit_kl(
         tidb: mx.array,
         tlogb: mx.array,
     ) -> tuple[mx.array, mx.array]:
-        if use_indep_aux:
+        if need_aux:
             y_hat_raw, y_pillars_r0, probs_r0, k_out_r0 = mod(xb[None], return_aux=True)  # type: ignore[misc]
             y_hat = y_hat_raw[0].astype(mx.float32)
         else:
@@ -759,12 +800,31 @@ def distill_layer_logit_kl(
             probs_r0 = None
             k_out_r0 = None
 
+        tok_w_main: mx.array | None = None
+        if use_pillar_w and probs_r0 is not None:
+            P = mod.num_experts
+            pw_vec = mx.array(
+                [float(cfg.pillar_loss_weights[p]) if p < len(cfg.pillar_loss_weights) else 1.0 for p in range(P)],
+                dtype=mx.float32,
+            )
+            tok_w_main = mx.stop_gradient(mx.sum(probs_r0[0].astype(mx.float32) * pw_vec[None, :], axis=-1))
+
         diff = y_hat - yb
-        y_norm_sq = mx.sum(yb * yb) + 1e-8
-        rel_mse = mx.sum(diff * diff) / y_norm_sq
+        if tok_w_main is not None:
+            w_norm = tok_w_main / (mx.mean(tok_w_main) + 1e-8)
+            y_norm_sq = mx.sum(w_norm[:, None] * (yb * yb)) + 1e-8
+            rel_mse = mx.sum(w_norm[:, None] * (diff * diff)) / y_norm_sq
+        else:
+            y_norm_sq = mx.sum(yb * yb) + 1e-8
+            rel_mse = mx.sum(diff * diff) / y_norm_sq
         dot = mx.sum(y_hat * yb, axis=-1)
         denom = mx.sqrt(mx.sum(y_hat * y_hat, axis=-1) + 1e-6) * mx.sqrt(mx.sum(yb * yb, axis=-1) + 1e-6)
-        cos_loss = mx.mean(1.0 - dot / denom)
+        cos_tok = 1.0 - dot / denom
+        cos_loss = (
+            mx.mean(cos_tok * (tok_w_main / (mx.mean(tok_w_main) + 1e-8)))
+            if tok_w_main is not None
+            else mx.mean(cos_tok)
+        )
 
         kl_loss = compute_residual_highway_kl(
             y_hat,
@@ -777,6 +837,7 @@ def distill_layer_logit_kl(
             norm_eps,
             temperature=cfg.temperature,
             apply_final_norm=apply_final_norm,
+            sample_weights=tok_w_main,
         )
         total = rel_mse + 0.25 * cos_loss + float(cfg.kl_weight) * kl_loss
 
@@ -932,7 +993,8 @@ def run_large_corpus_kl_distillation(
                 {"role": "assistant", "content": ap},
             ]
             if getattr(tok, "chat_template", None):
-                ids = list(tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=False))
+                rendered = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+                ids = list(tok.encode(rendered))
             else:
                 ids = list(tok.encode(f"{sp}\nUser: {up}\nAssistant: {ap}"))
             ids = ids[: cfg.max_tokens_per_sample]
@@ -1095,15 +1157,60 @@ def run_large_corpus_kl_distillation(
 
                 x_all = np.concatenate(x_bufs.pop(lid), axis=0)
                 y_all = np.concatenate(y_bufs.pop(lid), axis=0)
+
+                # Snapshot initial parameters for strict monotonic guard (never regress donor-repaired layers!)
+                snap_wg, snap_wu, snap_wd = mx.array(dm.wg_stack), mx.array(dm.wu_stack), mx.array(dm.wd_stack)
+                snap_ps = mx.array(dm.pillar_scale)
+                snap_gate = mx.array(dm.gate.weight)
+                snap_sh_gate = mx.array(dm.shared_expert_gate.weight) if (dm.knowledge_first and dm.shared_expert_gate is not None) else None
+                snap_plink = mx.array(dm.pillar_link) if dm.interlinked else None
+                snap_lscales = mx.array(dm.loop_scales) if dm.interlinked else None
+                snap_lfb = mx.array(dm.loop_feedback) if dm.interlinked else None
+                snap_perm_g = mx.array(dm.perm_gate.weight) if (dm.factorial_routing and dm.perm_gate is not None) else None
+                snap_perm_r = mx.array(dm.perm_rank_logits) if dm.factorial_routing else None
+                snap_indep_g = mx.array(dm.indep_gate_logits) if dm.factorial_routing else None
+                snap_lmix_g = mx.array(dm.link_mix_gate.weight) if (dm.factorial_routing and dm.link_mix_gate is not None) else None
+                snap_fstr = mx.array(dm.factorial_strength) if dm.factorial_routing else None
+
                 l0, l1, k0, k1 = distill_layer_logit_kl(
                     dm, x_all, y_all, h_final_all, top_ids_all, top_logits_all,
                     lm_head_mx, norm_w_mx, norm_eps, cfg=cfg, apply_final_norm=has_final_norm,
                 )
+                reverted = False
+                if cfg.monotonic_guard and l1 > l0:
+                    reverted = True
+                    dm.wg_stack, dm.wu_stack, dm.wd_stack = snap_wg, snap_wu, snap_wd
+                    dm.pillar_scale = snap_ps
+                    dm.gate.weight = snap_gate
+                    if dm.has_pillar_lora:
+                        dm.wg_lora_b = mx.zeros_like(dm.wg_lora_b)
+                        dm.wu_lora_b = mx.zeros_like(dm.wu_lora_b)
+                        dm.wd_lora_b = mx.zeros_like(dm.wd_lora_b)
+                    if snap_sh_gate is not None and dm.shared_expert_gate is not None:
+                        dm.shared_expert_gate.weight = snap_sh_gate
+                    if dm.interlinked and snap_plink is not None and snap_lscales is not None and snap_lfb is not None:
+                        dm.pillar_link = snap_plink
+                        dm.loop_scales = snap_lscales
+                        dm.loop_feedback = snap_lfb
+                    if dm.factorial_routing:
+                        if snap_perm_g is not None and dm.perm_gate is not None:
+                            dm.perm_gate.weight = snap_perm_g
+                        if snap_perm_r is not None:
+                            dm.perm_rank_logits = snap_perm_r
+                        if snap_indep_g is not None:
+                            dm.indep_gate_logits = snap_indep_g
+                        if snap_lmix_g is not None and dm.link_mix_gate is not None:
+                            dm.link_mix_gate.weight = snap_lmix_g
+                        if snap_fstr is not None:
+                            dm.factorial_strength = snap_fstr
+                    l1, k1 = l0, k0
+
                 init_tots.append(l0); fin_tots.append(l1)
                 init_kls.append(k0); fin_kls.append(k1)
+                tag = " [REVERTED]" if reverted else ""
                 print(
                     f"  L{lid:02d} ({comp_idx + 1:2d}/{len(comp_moes)}): "
-                    f"total {l0:.4f} -> {l1:.4f} | logit_KL {k0:.4f} -> {k1:.4f}",
+                    f"total {l0:.4f} -> {l1:.4f} | logit_KL {k0:.4f} -> {k1:.4f}{tag}",
                     flush=True,
                 )
 
